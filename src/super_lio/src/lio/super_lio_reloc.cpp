@@ -908,7 +908,7 @@ void SuperLIOReLoc::updateDynamicMap() {
         const V3 p_world = state.R.R_ * points_body_v3_[idx] + state.p;
         const Eigen::Vector2i bkey(static_cast<int>(std::floor(p_world.x())),
                                    static_cast<int>(std::floor(p_world.y())));
-        auto& blk = wall_blocks[bkey];
+        auto& blk = wall_blocks.try_emplace(bkey, Eigen::Matrix2d::Zero(), 0).first->second;
         // Cap per-1m-block weight at 4 samples so one dense near wall cannot mask corridor slip.
         if (blk.second < 4) {
           const Eigen::Vector2d u_xy = n_xy / std::sqrt(n_xy_norm2);

@@ -214,6 +214,26 @@ private:
     int post_kf_count = 0;
   };
 
+  struct CarveKey {
+    FineKey sub_key;
+    FineKey sample_key;
+    bool whole_subvoxel = false;
+
+    bool operator==(const CarveKey& other) const {
+      return sub_key == other.sub_key && sample_key == other.sample_key &&
+             whole_subvoxel == other.whole_subvoxel;
+    }
+  };
+
+  struct CarveKeyHash {
+    std::size_t operator()(const CarveKey& key) const noexcept {
+      return FineKeyHash{}(key.sub_key) ^ (FineKeyHash{}(key.sample_key) << 1) ^
+             static_cast<std::size_t>(key.whole_subvoxel);
+    }
+  };
+
+  using RemovedSamples = std::unordered_set<CarveKey, CarveKeyHash>;
+
   struct CommitJob {
     std::uint64_t generation = 0;
     std::string map_dir;
@@ -227,7 +247,7 @@ private:
     std::unordered_set<FineKey, FineKeyHash> l0_noise_filtered_keys;
     std::unordered_map<FineKey, AddedVoxel, FineKeyHash> added_voxels;
     std::unordered_set<FineKey, FineKeyHash> removed_subvoxels;
-    std::unordered_set<FineKey, FineKeyHash> removed_l0_fine_keys;
+    RemovedSamples removed_l0_fine_keys;
     std::unordered_set<FineKey, FineKeyHash> newly_occupied;
     std::unordered_set<FineKey, FineKeyHash> newly_cleared;
     bool sync_pcd = true;
@@ -288,16 +308,16 @@ private:
   std::uint64_t next_voxel_revision_ = 0;
   std::unordered_map<FineKey, AddedVoxel, FineKeyHash> added_voxels_;
   std::unordered_set<FineKey, FineKeyHash> removed_subvoxels_;
-  std::unordered_set<FineKey, FineKeyHash> removed_l0_fine_keys_;
+  RemovedSamples removed_l0_fine_keys_;
   std::unordered_map<FineKey, std::uint64_t, FineKeyHash> partial_carved_l0_voxels_;
 
   // Online multi-keyframe evidence accumulators & pre-L1 quarantine buffers.
   std::unordered_map<FineKey, PendingAdd, FineKeyHash> pending_add_;
   std::unordered_map<FineKey, CarveMiss, FineKeyHash> carve_miss_;
-  std::unordered_map<FineKey, CarveMiss, FineKeyHash> carve_fine_miss_;
+  std::unordered_map<CarveKey, CarveMiss, CarveKeyHash> carve_fine_miss_;
   std::unordered_map<FineKey, CarveMiss, FineKeyHash> orphan_fov_miss_;
   std::unordered_map<FineKey, QuarantinedAdd, FineKeyHash> quarantined_adds_;
-  std::unordered_map<FineKey, QuarantinedCarve, FineKeyHash> quarantined_carves_;
+  std::unordered_map<CarveKey, QuarantinedCarve, CarveKeyHash> quarantined_carves_;
   bool has_last_kf_ = false;
   BASIC::SE3 last_kf_pose_;
   std::size_t kf_counter_ = 0;
@@ -306,11 +326,11 @@ private:
   // Commit tracking & async worker state.
   std::unordered_map<FineKey, AddedVoxel, FineKeyHash> committed_added_voxels_;
   std::unordered_set<FineKey, FineKeyHash> committed_removed_keys_;
-  std::unordered_set<FineKey, FineKeyHash> committed_removed_fine_keys_;
+  RemovedSamples committed_removed_fine_keys_;
   std::unordered_map<FineKey, std::uint64_t, FineKeyHash> committed_partial_l0_voxels_;
   std::unordered_map<FineKey, AddedVoxel, FineKeyHash> inflight_added_snapshot_;
   std::unordered_set<FineKey, FineKeyHash> inflight_removed_snapshot_;
-  std::unordered_set<FineKey, FineKeyHash> inflight_removed_fine_snapshot_;
+  RemovedSamples inflight_removed_fine_snapshot_;
   std::unordered_map<FineKey, std::uint64_t, FineKeyHash> inflight_partial_l0_snapshot_;
   // Occupancy-map dirty cells deferred after a transient syncPgmMap() write failure.
   // Tracked independently from committed PCD keys so PCD writes and removals never stall.

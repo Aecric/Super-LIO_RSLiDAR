@@ -592,7 +592,7 @@ bool DynamicMapUpdater::recomputeSurvivingL0Centroid(const FineKey& fk, V3& out_
   V3 weighted_sum = V3::Zero();
   int total_cnt = 0;
   for (const auto& s : it->second) {
-    if (removed_l0_fine_keys_.count(s.sample_key)) continue;
+    if (removed_l0_fine_keys_.count({fk, s.sample_key})) continue;
     weighted_sum += s.centroid * static_cast<scalar>(s.count);
     total_cnt += s.count;
   }
@@ -782,7 +782,7 @@ void DynamicMapUpdater::populateIndex(OctVoxMapType& ivox, const VV3& transient_
       if (!v.allFinite()) continue;
       const FineKey fk = ivox.toFineKey(v);
       if (removed_subvoxels_.count(fk) || l0_noise_filtered_keys_.count(fk)) continue;
-      if (!removed_l0_fine_keys_.empty() && removed_l0_fine_keys_.count(toFineSampleKey(v))) {
+      if (!removed_l0_fine_keys_.empty() && removed_l0_fine_keys_.count({fk, toFineSampleKey(v)})) {
         continue;
       }
       base_pts.push_back(v);
@@ -831,7 +831,7 @@ void DynamicMapUpdater::purgePendingInZone(const ExcludeFn& in_vehicle_zone) {
     }
   }
   for (auto it = carve_fine_miss_.begin(); it != carve_fine_miss_.end();) {
-    const V3 approx_center = (it->first.cast<scalar>() + V3::Constant(scalar(0.5))) * kFineSampleRes;
+    const V3 approx_center = (it->first.sample_key.cast<scalar>() + V3::Constant(scalar(0.5))) * kFineSampleRes;
     if (in_vehicle_zone(approx_center)) {
       it = carve_fine_miss_.erase(it);
     } else {
@@ -982,7 +982,7 @@ bool DynamicMapUpdater::applyConfirmedCarve(const QuarantinedCarve& qc, OctVoxMa
   }
 
   if (l0_centroids_.count(fk) && !l0_protected_keys_.count(fk) && !removed_subvoxels_.count(fk)) {
-    if (removed_l0_fine_keys_.insert(qc.fine_sample_key).second) {
+    if (removed_l0_fine_keys_.insert({fk, qc.fine_sample_key}).second) {
       changed = true;
       V3 surv = V3::Zero();
       if (recomputeSurvivingL0Centroid(fk, surv)) {
@@ -1200,6 +1200,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
   std::unordered_map<FineKey, HitBucket, FineKeyHash> add_hits;
   std::unordered_set<FineKey, FineKeyHash> direct_hit_keys;
   std::unordered_map<FineKey, FineDirectBin, FineKeyHash> direct_fine_bins;
+  std::unordered_map<CarveKey, int, CarveKeyHash> direct_sample_counts;
   std::unordered_map<FineKey, NormalAccum, FineKeyHash> normal_cells;
   std::unordered_map<RayBucketKey, CarveRay, RayBucketHash> carve_rays;
   std::unordered_map<Eigen::Vector2i, float, Grid2DHash> sector_min_range;
@@ -1250,6 +1251,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
       direct_hit_keys.insert(fk);
 
       const FineKey sk = toFineSampleKey(p_world);
+      ++direct_sample_counts[{fk, sk}];
       auto& fbin = direct_fine_bins[sk];
       fbin.sum += p_world;
       fbin.count += 1;
@@ -1377,16 +1379,16 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
             if (cit->second.count == 0) carve_miss_.erase(cit);
           }
         }
-        if (auto qit = quarantined_carves_.find(fk);
-            qit != quarantined_carves_.end() && qit->second.whole_subvoxel) {
+        if (auto qit = quarantined_carves_.find({fk, FineKey::Zero(), true});
+            qit != quarantined_carves_.end()) {
           quarantined_carves_.erase(qit);
         }
         orphan_fov_miss_.erase(fk);
       }
     }
-    for (const auto& [sk, fbin] : direct_fine_bins) {
-      if (fbin.count < shield_min_pts) continue;
-      if (auto fit = carve_fine_miss_.find(sk); fit != carve_fine_miss_.end()) {
+    for (const auto& [key, count] : direct_sample_counts) {
+      if (count < shield_min_pts) continue;
+      if (auto fit = carve_fine_miss_.find(key); fit != carve_fine_miss_.end()) {
         if (is_carve_stale(fit->second.last_stamp)) {
           carve_fine_miss_.erase(fit);
         } else {
@@ -1592,7 +1594,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
   std::unordered_set<FineKey, FineKeyHash> penalized_pending_kf;
   std::unordered_set<FineKey, FineKeyHash> penalized_quarantine_kf;
   std::unordered_set<FineKey, FineKeyHash> carved_vox_kf;
-  std::unordered_set<FineKey, FineKeyHash> carved_fine_kf;
+  std::unordered_set<CarveKey, CarveKeyHash> carved_fine_kf;
   penalized_pending_kf.reserve(256);
   carved_vox_kf.reserve(512);
   carved_fine_kf.reserve(256);
@@ -1600,8 +1602,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
   std::vector<FineKey> ray_visited;
   ray_visited.reserve(64);
 
-  auto update_carve_miss = [&](std::unordered_map<FineKey, CarveMiss, FineKeyHash>& table,
-                               const FineKey& key, const V3& ray_origin) -> CarveMiss& {
+  auto update_carve_miss = [&](auto& table, const auto& key, const V3& ray_origin) -> CarveMiss& {
     auto [mit, inserted] = table.try_emplace(key);
     CarveMiss& cm = mit->second;
     if (!inserted && is_carve_stale(cm.last_stamp)) {
@@ -1705,7 +1706,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
     if (is_base) {
       if (auto lit = l0_fine_samples_.find(fk); lit != l0_fine_samples_.end() && lit->second.size() > 1) {
         for (const auto& s : lit->second) {
-          if (!removed_l0_fine_keys_.count(s.sample_key)) ++active_l0_samples;
+          if (!removed_l0_fine_keys_.count({fk, s.sample_key})) ++active_l0_samples;
         }
         if (active_l0_samples > 1) l0_samples = &lit->second;
       }
@@ -1713,7 +1714,8 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
 
     if (l1_samples || l0_samples) {
       auto check_fine_sample = [&](const V3& s_pt, const FineKey& sk) {
-        if (carved_fine_kf.count(sk)) return;
+        const CarveKey key{fk, sk};
+        if (carved_fine_kf.count(key) || quarantined_carves_.count(key)) return;
         if (input.in_vehicle_zone && input.in_vehicle_zone(s_pt)) return;
         if (is_point_shielded(s_pt)) return;
         const V3 rel = s_pt - ray_origin;
@@ -1722,13 +1724,13 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
         const float perp2 = static_cast<float>((rel - dir * static_cast<scalar>(proj)).squaredNorm());
         if (perp2 > ray_radius2) return;
 
-        carved_fine_kf.insert(sk);
-        CarveMiss& cm = update_carve_miss(carve_fine_miss_, sk, ray_origin);
+        carved_fine_kf.insert(key);
+        CarveMiss& cm = update_carve_miss(carve_fine_miss_, key, ray_origin);
         if (cm.count >= need_misses && cm.max_baseline >= min_baseline) {
           QuarantinedCarve qc{tracking_epoch_, input.stamp, fk, sk, /*whole=*/false, is_base, 0};
-          carve_fine_miss_.erase(sk);
+          carve_fine_miss_.erase(key);
           if (eff_quarantine > 0.0) {
-            quarantined_carves_.try_emplace(sk, qc);
+            quarantined_carves_.try_emplace(key, qc);
           } else if (applyConfirmedCarve(qc, ivox, carved_subvoxels_this_scan)) {
             patch_changed = true;
           }
@@ -1742,7 +1744,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
         }
       } else if (l0_samples) {
         for (const auto& ls : *l0_samples) {
-          if (removed_l0_fine_keys_.count(ls.sample_key)) continue;
+          if (removed_l0_fine_keys_.count({fk, ls.sample_key})) continue;
           check_fine_sample(ls.centroid, ls.sample_key);
         }
       }
@@ -1766,7 +1768,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
       QuarantinedCarve qc{tracking_epoch_, input.stamp, fk, FineKey::Zero(), /*whole=*/true, is_base, 0};
       carve_miss_.erase(fk);
       if (eff_quarantine > 0.0) {
-        quarantined_carves_[fk] = qc;
+        quarantined_carves_.try_emplace(CarveKey{fk, FineKey::Zero(), true}, qc);
       } else if (applyConfirmedCarve(qc, ivox, carved_subvoxels_this_scan)) {
         patch_changed = true;
       }
@@ -1928,15 +1930,18 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
       const float az = std::atan2(dir_f.y(), dir_f.x());
       const Eigen::Vector2i sec_key(static_cast<int>(std::floor(az * kSectorAngleScale)),
                                     static_cast<int>(std::floor(el * kSectorAngleScale)));
-      // Reject if occluded by any foreground obstacle in this 3x3 deg angular neighborhood.
+      // Require a background return near the candidate direction and reject foreground occlusion.
+      bool covered = false;
       for (int da = -1; da <= 1; ++da) {
         for (int de = -1; de <= 1; ++de) {
           auto sit = sector_min_range.find(Eigen::Vector2i(sec_key.x() + da, sec_key.y() + de));
-          if (sit != sector_min_range.end() && sit->second < dist + 0.25f) {
-            return;
-          }
+          if (sit == sector_min_range.end()) continue;
+          if (sit->second < dist + 0.25f) return;
+          covered = true;
         }
       }
+
+      if (!covered) return;
 
       CarveMiss& om = update_carve_miss(orphan_fov_miss_, fk, fallback_origin);
       const int req = std::max(4, is_base ? cfg.carve_confirm_misses : cfg.carve_added_misses);
@@ -1956,7 +1961,7 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
       orphan_fov_miss_.erase(fk);
       QuarantinedCarve qc{tracking_epoch_, input.stamp, fk, FineKey::Zero(), true, is_base, 0};
       if (eff_quarantine > 0.0) {
-        quarantined_carves_[fk] = qc;
+        quarantined_carves_.try_emplace(CarveKey{fk, FineKey::Zero(), true}, qc);
       } else if (applyConfirmedCarve(qc, ivox, carved_subvoxels_this_scan)) {
         patch_changed = true;
       }
@@ -2351,7 +2356,7 @@ CloudPtr DynamicMapUpdater::synthesizePersistentMap(const CommitJob& job) {
     if (!v.allFinite()) continue;
     const FineKey fk = (v * job.sub_inv_resolution).array().floor().cast<int>();
     if (job.removed_subvoxels.count(fk) || job.l0_noise_filtered_keys.count(fk)) continue;
-    if (!job.removed_l0_fine_keys.empty() && job.removed_l0_fine_keys.count(toFineSampleKey(v))) {
+    if (!job.removed_l0_fine_keys.empty() && job.removed_l0_fine_keys.count({fk, toFineSampleKey(v)})) {
       continue;
     }
     out->points.push_back(pt);
@@ -2493,7 +2498,7 @@ bool DynamicMapUpdater::writePatchStateAtomic(const CommitJob& job, const std::s
   const fs::path tmp = patch_dir / ("." + dst.filename().string() + ".tmp");
 
   std::vector<std::uint8_t> buf;
-  buf.reserve(64 + job.removed_subvoxels.size() * 12 + job.removed_l0_fine_keys.size() * 12 +
+  buf.reserve(64 + job.removed_subvoxels.size() * 12 + job.removed_l0_fine_keys.size() * 24 +
               job.added_voxels.size() * 64);
 
   auto append_bytes = [&](const void* ptr, std::size_t n) {
@@ -2512,7 +2517,7 @@ bool DynamicMapUpdater::writePatchStateAtomic(const CommitJob& job, const std::s
 
   constexpr char kMagic[8] = {'S', 'L', 'I', 'O', 'P', 'A', 'T', '1'};
   append_bytes(kMagic, 8);
-  append_u32(1u);
+  append_u32(2u);
   append_u64(job.base_fingerprint);
   append_u64(job.base_map ? static_cast<std::uint64_t>(job.base_map->size()) : 0ull);
   append_f32(job.sub_resolution);
@@ -2525,10 +2530,12 @@ bool DynamicMapUpdater::writePatchStateAtomic(const CommitJob& job, const std::s
   }
 
   append_u64(static_cast<std::uint64_t>(job.removed_l0_fine_keys.size()));
-  for (const auto& sk : job.removed_l0_fine_keys) {
-    append_i32(sk.x());
-    append_i32(sk.y());
-    append_i32(sk.z());
+  for (const auto& key : job.removed_l0_fine_keys) {
+    for (const auto* coords : {&key.sub_key, &key.sample_key}) {
+      append_i32(coords->x());
+      append_i32(coords->y());
+      append_i32(coords->z());
+    }
   }
 
   append_u64(static_cast<std::uint64_t>(job.added_voxels.size()));
@@ -2610,7 +2617,7 @@ bool DynamicMapUpdater::loadPatchStateFile(const std::string& src, std::uint64_t
   std::uint64_t fp = 0, n_pts = 0;
   float stored_sub_res = 0.0f;
   if (!read_bytes(magic, 8) || std::memcmp(magic, "SLIOPAT1", 8) != 0) return false;
-  if (!read_u32(ver) || ver != 1u) return false;
+  if (!read_u32(ver) || (ver != 1u && ver != 2u)) return false;
   if (!read_u64(fp) || !read_u64(n_pts) || !read_f32(stored_sub_res)) return false;
   if (fp != expected_fp || n_pts != static_cast<std::uint64_t>(expected_pts)) {
     LOG(WARNING) << " ---> [MapUpdate] patch state origin fingerprint mismatch; ignoring stale patch";
@@ -2635,12 +2642,32 @@ bool DynamicMapUpdater::loadPatchStateFile(const std::string& src, std::uint64_t
 
   std::uint64_t n_rem_fine = 0;
   if (!read_u64(n_rem_fine) || n_rem_fine > 20000000ull) return false;
-  std::unordered_set<FineKey, FineKeyHash> rem_fine;
-  rem_fine.reserve(static_cast<std::size_t>(n_rem_fine) + 8);
+  RemovedSamples rem_fine;
+  std::unordered_set<FineKey, FineKeyHash> legacy_samples;
   for (std::uint64_t i = 0; i < n_rem_fine; ++i) {
     std::int32_t x = 0, y = 0, z = 0;
     if (!read_i32(x) || !read_i32(y) || !read_i32(z)) return false;
-    rem_fine.emplace(x, y, z);
+    const FineKey key(x, y, z);
+    if (ver == 1u) {
+      legacy_samples.insert(key);
+      continue;
+    }
+    if (!read_i32(x) || !read_i32(y) || !read_i32(z)) return false;
+    if (!l0_protected_keys_.count(key)) rem_fine.insert({key, FineKey(x, y, z)});
+  }
+  if (!legacy_samples.empty()) {
+    // Version 1 did not preserve ownership. Restore ambiguous geometry from L0.
+    std::unordered_map<FineKey, FineKey, FineKeyHash> owners;
+    std::unordered_set<FineKey, FineKeyHash> ambiguous;
+    for (const auto& [fk, samples] : l0_fine_samples_) {
+      for (const auto& sample : samples) {
+        if (!legacy_samples.count(sample.sample_key)) continue;
+        if (!owners.try_emplace(sample.sample_key, fk).second) ambiguous.insert(sample.sample_key);
+      }
+    }
+    for (const auto& [sk, fk] : owners) {
+      if (!ambiguous.count(sk) && !l0_protected_keys_.count(fk)) rem_fine.insert({fk, sk});
+    }
   }
 
   std::uint64_t n_added = 0;
@@ -2678,7 +2705,7 @@ bool DynamicMapUpdater::loadPatchStateFile(const std::string& src, std::uint64_t
     bool any_removed = false;
     bool any_alive = false;
     for (const auto& s : samples) {
-      if (removed_l0_fine_keys_.count(s.sample_key)) any_removed = true;
+      if (removed_l0_fine_keys_.count({fk, s.sample_key})) any_removed = true;
       else any_alive = true;
     }
     if (any_removed && any_alive) {

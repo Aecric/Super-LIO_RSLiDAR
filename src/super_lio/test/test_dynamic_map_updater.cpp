@@ -356,6 +356,7 @@ TEST_F(DynamicMapUpdaterTest, CarvingDeduplicatesOnlyAfterRayProximityCheck) {
   RelocOptions opts = makeFastTestOptions();
   opts.map_update.carve_confirm_misses = 2;
   opts.map_update.carve_min_baseline = 0.30;
+  opts.map_update.carve_min_margin = opts.map_update.carve_margin;
   opts.map_update.carve_ray_radius = 0.06;  // Tight 6 cm radius around centroid (3.125, 0.125, 0.625).
 
   DynamicMapUpdater updater(tmp.path().string(), "global.pcd", opts);
@@ -395,6 +396,93 @@ TEST_F(DynamicMapUpdaterTest, CarvingDeduplicatesOnlyAfterRayProximityCheck) {
   EXPECT_FALSE(updater.processScan(makeScanInput(1.0, V3(0.0, 0.0, 0.625), &s1), ivox));
   EXPECT_TRUE(updater.processScan(makeScanInput(2.0, V3(0.0, 0.40, 0.625), &s2), ivox));
   EXPECT_EQ(updater.removedCount(), 1u);
+}
+
+TEST_F(DynamicMapUpdaterTest, PartialCarvePreservesNeighborSharingFineSampleKeyAfterRestart) {
+  TempMapDir tmp;
+  auto base = makeRoomMap(true);
+  const V3 target(3.125, 0.24, 0.625);
+  const V3 neighbor(3.125, 0.26, 0.625);
+  for (const V3& v : {target, neighbor}) {
+    base->push_back(PointType(v.x(), v.y(), v.z(), 50.0f));
+  }
+  const auto pcd = tmp.path() / "global.pcd";
+  ASSERT_EQ(pcl::io::savePCDFileBinary(pcd.string(), *base), 0);
+  auto opts = makeFastTestOptions();
+  opts.map_update.carve_ray_radius = 0.008;
+  opts.map_update.pgm.enable = false;
+  DynamicMapUpdater updater(tmp.path().string(), "global.pcd", opts);
+  updater.setBaseMap(base);
+  DynamicMapUpdater::OctVoxMapType ivox({0.5f, 100000});
+  updater.populateIndex(ivox, {});
+  for (int frame = 0; frame < 2; ++frame) {
+    const V3 origin(0, frame * 0.4, target.z());
+    const auto scan = makeWorldPointScan(origin + 1.8 * (target - origin), origin);
+    updater.processScan(makeScanInput(frame + 1, origin, &scan), ivox);
+  }
+  ASSERT_EQ(updater.removedCount(), 1u);
+  ASSERT_TRUE(updater.flushSyncIfNeeded());
+  auto check_points = [&](const PointCloudType& cloud) {
+    const auto contains = [&](const V3& v) {
+      return std::any_of(cloud.begin(), cloud.end(), [&](const PointType& p) {
+        return (V3(p.x, p.y, p.z) - v).norm() < 1e-4;
+      });
+    };
+    EXPECT_FALSE(contains(target));
+    EXPECT_TRUE(contains(neighbor));
+  };
+  CloudPtr live(new PointCloudType());
+  ASSERT_EQ(pcl::io::loadPCDFile(pcd.string(), *live), 0);
+  check_points(*live);
+  DynamicMapUpdater restarted(tmp.path().string(), "global.pcd", opts);
+  ASSERT_TRUE(restarted.restorePersistedSession(live));
+  check_points(*live);
+}
+
+TEST_F(DynamicMapUpdaterTest, ContinuousMissesDoNotRestartWholeVoxelQuarantine) {
+  TempMapDir tmp;
+  auto opts = makeFastTestOptions();
+  opts.map_update.quarantine_sec = 8;
+  opts.map_update.max_commit_defer_sec = 8;
+  DynamicMapUpdater updater(tmp.path().string(), "global.pcd", opts);
+  updater.setBaseMap(makeRoomMap(true));
+  DynamicMapUpdater::OctVoxMapType ivox({0.5f, 100000});
+  updater.populateIndex(ivox, {});
+  const V3 target(3.125, 0.125, 0.625);
+  for (int frame = 0; frame < 10; ++frame) {
+    const V3 origin(0, 0.4 * (frame % 2), target.z());
+    const auto scan = makeWorldPointScan(origin + 1.8 * (target - origin), origin);
+    updater.processScan(makeScanInput(frame + 1, origin, &scan), ivox);
+    EXPECT_EQ(updater.removedCount(), frame == 9 ? 1u : 0u);
+  }
+}
+
+TEST_F(DynamicMapUpdaterTest, OrphanCarvingRequiresObservedAzimuth) {
+  TempMapDir tmp;
+  auto base = makeRoomMap();
+  const V3 target(-2.125, 0.125, 0.625);
+  // Enough original returns to survive the startup floating-noise filter.
+  for (int i = 0; i < 7; ++i) {
+    base->push_back(PointType(target.x(), target.y(), target.z(), 50.0f));
+  }
+  auto opts = makeFastTestOptions();
+  opts.map_update.clean_l0_floating_noise = true;
+  DynamicMapUpdater updater(tmp.path().string(), "global.pcd", opts);
+  updater.setBaseMap(base);
+  DynamicMapUpdater::OctVoxMapType ivox({0.5f, 100000});
+  updater.populateIndex(ivox, {});
+  V3 representative;
+  const auto key = ivox.toFineKey(target);
+  ASSERT_TRUE(ivox.getSubVoxel(key, representative, nullptr));
+  for (int frame = 0; frame < 6; ++frame) {
+    const V3 origin(0, 0.4 * (frame % 2), target.z());
+    PointCloudType scan;
+    for (int i = 0; i < 80; ++i) {
+      scan.push_back(PointType(5.0f, i * 0.015f, i % 2 == 0 ? -0.8f : 0.8f, 10.0f));
+    }
+    updater.processScan(makeScanInput(frame + 1, origin, &scan), ivox);
+  }
+  EXPECT_TRUE(ivox.getSubVoxel(key, representative, nullptr));
 }
 
 // P2 #5: When factory map directory has no map.pgm/map.yaml, later commits must never back up
