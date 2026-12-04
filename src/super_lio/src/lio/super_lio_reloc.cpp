@@ -72,7 +72,8 @@ inline bool compute_error(
 
 SuperLIOReLoc::~SuperLIOReLoc() {
   if (map_updater_) {
-    map_updater_->flushSyncIfNeeded(/*rebuild_reloc_targets=*/false, nullptr);
+    map_updater_->flushSyncIfNeeded(/*rebuild_reloc_targets=*/false, nullptr,
+                                    /*force_all_dirty=*/true);
   }
 }
 
@@ -89,6 +90,10 @@ void SuperLIOReLoc::init(){
   init_obs_data_.reset(new PointCloudType());
   
   points_world_v3_.reserve(21000);
+  effect_mask_.assign(20000, 0);
+  effect_knn_mask_.assign(20000, 0);
+  effect_base_mask_.assign(20000, 0);
+  effect_errors_.assign(20000, 0.0f);
   abcd_vec_.resize(20000);
   effect_knn_idxs_.resize(20000);
   voxel_grid_fliter_.setLeafSize(g_voxel_fliter_size);
@@ -384,8 +389,17 @@ bool SuperLIOReLoc::map_init(){
   if (data_wrapper_->localization()) {
     map_updater_ = std::make_unique<DynamicMapUpdater>(
         g_save_map_dir, g_map_name, data_wrapper_->relocOptions());
-    map_updater_->setBaseMap(point_map_);
+    auto effective_map = point_map_;
+    if (map_updater_->restorePersistedSession(effective_map)) {
+      point_map_ = std::move(effective_map);
+    } else {
+      if (!effective_map) return false;
+      map_updater_->setBaseMap(point_map_);
+    }
     rebuildFixedIndex({});
+    if (map_updater_->addedCount() > 0 || map_updater_->removedCount() > 0) {
+      data_wrapper_->pubMapPatch(map_updater_->buildPatchDebugCloud());
+    }
   } else {
     VV3 point_map_v3;
     point_map_v3.reserve(point_map_->size());
@@ -832,16 +846,25 @@ void SuperLIOReLoc::updateVehicleLayer() {
     LOG(INFO) << GREEN << " ---> [Vehicle] map update " << (collecting ? "started" : "stopped") << ": "
               << layer_cloud_.size() << " cells so far" << RESET;
   }
-  // Only from a tracked pose: a pose that is off would write the error into the
-  // map. Standing still adds no new view, only whatever the pose drifts.
-  if (!collecting || data_wrapper_->locState() != 2 || frame_still_) return;
-  const SE3 pose = kf_->GetSE3();
+  // Only from a currently healthy tracked pose: verify finite state and >= 10 matches on THIS
+  // scan (UpdateMap runs ahead of Output()'s LOST transition).
+  if (!collecting || data_wrapper_->locState() != 2 || verify_left_ > 0 || frame_still_) return;
+  const auto nav = kf_->GetNavState();
+  if (!nav.p.allFinite() || !nav.R.R_.allFinite()) return;
+  std::size_t matched = 0;
+  for (std::size_t i = 0; i < effect_knn_num_; ++i) {
+    if (effect_mask_[effect_knn_idxs_[i]]) ++matched;
+  }
+  if (matched < 10) return;
+
+  const SE3 pose(nav.R, nav.p);
+  const V3 lever_arm = g_lidar_imu.t_;
   const scalar min_range2 = update.min_range * update.min_range;
   VV3 points;
   points.reserve(ds_undistort_->size());
   for (std::size_t i = 0; i < ds_undistort_->size(); ++i) {
     const V3& body = points_body_v3_[i];
-    if (body.squaredNorm() < min_range2) continue;
+    if ((body - lever_arm).squaredNorm() < min_range2) continue;
     const V3 world = pose.R_ * body + pose.t_;
     if (inVehicleRegion(world)) points.push_back(world);
   }
@@ -855,22 +878,71 @@ void SuperLIOReLoc::updateDynamicMap() {
   const auto state = kf_->GetSysState();
   if (!state.p.allFinite() || !state.R.R_.allFinite() || !state.v.allFinite() || !state.bg.allFinite()) return;
 
+  std::size_t matched = 0;
+  std::size_t base_matched = 0;
+  int base_wall_matched = 0;
+  double sq_err_sum = 0.0;
+  std::unordered_map<Eigen::Vector2i, std::pair<Eigen::Matrix2d, int>, DynamicMapUpdater::Grid2DHash>
+      wall_blocks;
+  wall_blocks.reserve(64);
+
+  for (std::size_t i = 0; i < effect_knn_num_; ++i) {
+    const int idx = effect_knn_idxs_[i];
+    if (!effect_mask_[idx]) continue;
+    ++matched;
+
+    const double err = static_cast<double>(effect_errors_[idx]);
+    const bool is_l0 = (effect_base_mask_[idx] != 0);
+    if (!is_l0) continue;
+
+    ++base_matched;
+    sq_err_sum += err * err;
+
+    const auto& abcd = abcd_vec_[idx];
+    // Non-ground structural plane (vertical wall / pillar / cabinet): |n_z| < 0.65.
+    if (std::abs(abcd[2]) < 0.65) {
+      const Eigen::Vector2d n_xy(abcd[0], abcd[1]);
+      const double n_xy_norm2 = n_xy.squaredNorm();
+      if (n_xy_norm2 > 0.25) {
+        ++base_wall_matched;
+        const V3 p_world = state.R.R_ * points_body_v3_[idx] + state.p;
+        const Eigen::Vector2i bkey(static_cast<int>(std::floor(p_world.x())),
+                                   static_cast<int>(std::floor(p_world.y())));
+        auto& blk = wall_blocks.try_emplace(bkey, Eigen::Matrix2d::Zero(), 0).first->second;
+        // Cap per-1m-block weight at 4 samples so one dense near wall cannot mask corridor slip.
+        if (blk.second < 4) {
+          const Eigen::Vector2d u_xy = n_xy / std::sqrt(n_xy_norm2);
+          blk.first.noalias() += u_xy * u_xy.transpose();
+          blk.second += 1;
+        }
+      }
+    }
+  }
+
+  // Never feed or commit map updates on a scan that is about to trigger LOST in Output().
+  if (matched < 10) return;
+
   const double stamp = state.timestamp > 0.0 ? state.timestamp : data_wrapper_->now().seconds();
 
   if (!frame_still_) {
-    std::size_t matched = 0;
-    std::size_t base_matched = 0;
-    for (std::size_t i = 0; i < effect_knn_num_; ++i) {
-      const int idx = effect_knn_idxs_[i];
-      if (!effect_mask_[idx]) continue;
-      ++matched;
-      const V3 p_world = state.R.R_ * points_body_v3_[idx] + state.p;
-      if (ivox_->hasBaseSupport(p_world)) ++base_matched;
+    Eigen::Matrix2d H_xy = Eigen::Matrix2d::Zero();
+    for (const auto& [bkey, blk] : wall_blocks) {
+      H_xy += blk.first;
     }
+    const double tr = H_xy(0, 0) + H_xy(1, 1);
+    const double diff = H_xy(0, 0) - H_xy(1, 1);
+    const double disc = std::sqrt(diff * diff + 4.0 * H_xy(0, 1) * H_xy(0, 1));
+    const double lambda_min = std::max(0.0, 0.5 * (tr - disc));
+    const double anisotropy = (tr > 1e-6) ? (lambda_min / tr) : 0.0;
+    const double base_rmse =
+        (base_matched > 0) ? std::sqrt(sq_err_sum / static_cast<double>(base_matched)) : 1e9;
 
     double omega_sum = 0.0;
+    double omega_peak = 0.0;
     for (const auto& imu : measures_.imu) {
-      omega_sum += (imu.gyr - state.bg).norm();
+      const double w = (imu.gyr - state.bg).norm();
+      omega_sum += w;
+      omega_peak = std::max(omega_peak, w);
     }
     const double mean_omega = measures_.imu.empty() ? 0.0 : (omega_sum / measures_.imu.size());
 
@@ -879,13 +951,20 @@ void SuperLIOReLoc::updateDynamicMap() {
     in.pose = SE3(state.R, state.p);
     in.lidar_lever_arm = g_lidar_imu.t_;
     in.velocity = state.v;
-    in.angular_speed = mean_omega;
+    in.angular_speed = std::max(mean_omega, 0.7 * omega_peak);
     in.frame_still = frame_still_;
     in.driverseat_collecting = data_wrapper_->vehicleCollecting();
     in.ds_size = ds_undistort_->size();
     in.matched = matched;
     in.base_matched = base_matched;
+    in.observability_checked = true;
+    in.match_rmse = base_rmse;
+    in.base_wall_matched = base_wall_matched;
+    in.wall_min_eigenvalue = lambda_min;
+    in.wall_anisotropy = anisotropy;
     in.scan_undistort_imu = scan_undistort_full_.get();
+    in.scan_ray_origins_imu = &scan_ray_origins_imu_;
+    in.scan_undistort_valid = &scan_undistort_valid_;
     in.in_vehicle_zone = [this](const V3& p) { return inVehicleExclusionZone(p); };
 
     if (map_updater_->processScan(in, *ivox_)) {
@@ -937,16 +1016,20 @@ bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
   }
 
   const auto& options = data_wrapper_->relocOptions();
+  auto new_genz = std::make_unique<GenzRefiner>(options.genz);
+  auto new_fc = std::make_unique<FcGate>(options.fc);
+  if (!new_genz->SetTarget(restored_map) || !new_fc->SetTarget(restored_map)) {
+    message += " (failed to rebuild GenZ/FC targets)";
+    data_wrapper_->resetInputWatchdog();
+    return false;
+  }
+
   auto new_ndt = pcl::NormalDistributionsTransform<PointType, PointType>::Ptr(
       new pcl::NormalDistributionsTransform<PointType, PointType>());
   new_ndt->setTransformationEpsilon(1e-4);
   new_ndt->setMaximumIterations(25);
   new_ndt->setResolution(1.0);
   new_ndt->setInputTarget(restored_map);
-
-  auto new_genz = std::make_unique<GenzRefiner>(options.genz);
-  auto new_fc = std::make_unique<FcGate>(options.fc);
-  const bool targets_ok = new_genz->SetTarget(restored_map) && new_fc->SetTarget(restored_map);
 
   point_map_ = restored_map;
   rebuildFixedIndex(vehicle_points_);
@@ -955,10 +1038,8 @@ bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
   }
 
   ndt_ = std::move(new_ndt);
-  if (targets_ok) {
-    genz_ = std::move(new_genz);
-    fc_ = std::move(new_fc);
-  }
+  genz_ = std::move(new_genz);
+  fc_ = std::move(new_fc);
   if (options.cold_start.enable) {
     auto new_kiss = std::make_unique<KissGlobalMatcher>(options.kiss);
     if (new_kiss->SetTarget(point_map_)) kiss_ = std::move(new_kiss);
@@ -971,10 +1052,6 @@ bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
     data_wrapper_->notifyNav2MapReload(yaml_path);
   }
   data_wrapper_->resetInputWatchdog();
-  if (!targets_ok) {
-    message += " (warning: failed to rebuild GenZ/FC targets)";
-    return false;
-  }
   LOG(INFO) << GREEN << " ---> [MapUpdate] reset_map_to_origin succeeded: " << message << RESET;
   return true;
 }

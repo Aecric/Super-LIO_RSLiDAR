@@ -202,6 +202,10 @@ struct RelocOptions {
     int min_matched_points = 30;           // minimum matched plane points
     double min_base_ratio = 0.50;          // fraction of matched points supported by L0 base map
     int min_base_matched = 20;             // minimum L0-supported matched points
+    double max_match_rmse = 0.08;          // m, max plane-fit RMSE on L0-anchored matches
+    int min_base_wall_matched = 12;        // minimum L0 non-ground (wall/pillar) matched points
+    double min_wall_eig = 2.5;             // min eigenvalue of 2D horizontal L0 wall normal matrix
+    double min_wall_anisotropy = 0.06;     // lambda_min / trace of 2D L0 wall normal matrix (corridor gate)
     double max_speed = 1.5;                // m/s
     double max_angular_vel = 0.6;          // rad/s
     bool pause_during_driverseat = true;   // freeze L1 while /driverseat_in is collecting
@@ -222,16 +226,25 @@ struct RelocOptions {
     double confirm_min_age_sec = 2.0;      // s, min time span from first hit to reject moving objects
     int carve_confirm_misses = 8;          // distinct keyframes required to carve an L0 sub-voxel
     int carve_added_misses = 5;            // distinct keyframes required to carve an L1-added sub-voxel
-    double carve_margin = 0.35;            // m, safety margin before the distant hit point
+    double carve_margin = 0.35;            // m, max/fallback safety margin before distant hit point
+    double carve_min_margin = 0.10;        // m, grazing-aware tight margin on planar background surfaces
     double carve_ray_radius = 0.12;        // m, max point-to-ray perpendicular distance for a miss
     double carve_min_baseline = 0.25;      // m, min sensor translation spread across carving rays
-    double pending_ttl_sec = 30.0;         // s, expire unconfirmed candidates not seen recently
+    double pending_ttl_sec = 30.0;         // s, fallback candidate expiration window
+    double pending_add_ttl_sec = 0.0;      // s, 0 = auto max(pending_ttl_sec, confirm_min_age_sec * 3)
+    double carve_miss_ttl_sec = 0.0;       // s, 0 = auto pending_ttl_sec; decouples multi-pass carving TTL
+    int min_points_per_voxel = 1;          // min per-scan returns in sub-voxel within close_density_range
+    double close_density_range = 4.5;      // m, range within which min_points_per_voxel applies
+    bool require_neighbor_support = false; // reject isolated mid-air additions lacking 2-voxel support
+    bool clean_l0_floating_noise = false;  // prune isolated mid-air 1-2 voxel noise islands in L0
+    double quarantine_sec = 0.0;           // s, hold confirmed edits before mutating ivox/L1 (rollback on LOST)
 
     // Large-update commit trigger (persists global.pcd, syncs reloc targets + map.pgm).
     int min_changed_voxels = 40;           // total uncommitted 0.25 m sub-voxels (added + carved)
     int min_cluster_voxels = 16;           // OR single connected dirty cluster size (~1 m^2 object)
     double commit_cooldown_sec = 30.0;     // s, minimum interval between background commits
     double max_commit_defer_sec = 20.0;    // s, wait up to this long for standstill before committing
+    double max_uncommitted_age_sec = 0.0;  // s, >0 flushes aged small erasures/edits when standing still
 
     // 2D occupancy grid (map.pgm + map.yaml) synchronization.
     struct Pgm {

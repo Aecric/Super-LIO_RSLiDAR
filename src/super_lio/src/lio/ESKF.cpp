@@ -8,6 +8,12 @@ namespace LI2Sup{
 
 namespace {
 constexpr double kMaxImuPropagationDt = 0.2;
+
+SO3 NormalizeRotation(const SO3& rotation) {
+  // Repeated float matrix products can accumulate scale and shear. The
+  // filter and scan deskew both rely on transpose being the inverse.
+  return SO3(Quat(rotation.R_).normalized().toRotationMatrix());
+}
 }
 
 
@@ -92,7 +98,7 @@ void ESKF::SetInitialConditions(Options options, const V3& init_bg,
 void ESKF::SetX(const SysState& x) {
   last_imu_time_ = x.timestamp;      // TODO: The timestamp update is not strictly consistent.
   current_time_ = last_imu_time_;
-  R_ = x.R;
+  R_ = NormalizeRotation(x.R);
   p_ = x.p;
   v_ = x.v;
   bg_ = x.bg;
@@ -122,7 +128,7 @@ void ESKF::BuildNoise(const Options& options) {
 }
 
 void ESKF::Update() {
-  R_ = R_ * SO3::Exp(dx_.template block<3, 1>(0, 0));
+  R_ = NormalizeRotation(R_ * SO3::Exp(dx_.template block<3, 1>(0, 0)));
   p_ += dx_.template block<3, 1>(3, 0);
   v_ += dx_.template block<3, 1>(6, 0);
 
@@ -180,9 +186,7 @@ bool ESKF::Predict(const IMUData& imu, DynamicState& state_imu, DynamicState& st
   V3 gyr = 0.5 * (imu.gyr + forward_last_imu_.gyr) - bg_;
   V3 new_p = fw_p_ + fw_v_ * dt + 0.5 * (fw_R_.R() * acc) * dt * dt + 0.5 * g_ * dt * dt;
   V3 new_v = fw_v_ + fw_R_.R() * acc * dt + g_ * dt;
-  SO3 new_R = fw_R_ * SO3::Exp(gyr , dt);
-
-  fw_R_ = new_R;
+  fw_R_ = NormalizeRotation(fw_R_ * SO3::Exp(gyr, dt));
   fw_v_ = new_v;
   fw_p_ = new_p;
 
@@ -195,10 +199,9 @@ bool ESKF::Predict(const IMUData& imu, DynamicState& state_imu, DynamicState& st
   forward_time_ = imu.secs;
   forward_last_imu_ = imu;
 
-  new_R.R_ = fw_R_.R_ * g_odom_robo.R_;
+  state_robot.R = fw_R_.R_ * g_odom_robo.R_;
   new_p = fw_R_.R_ * ( - g_odom_robo.R_ * g_odom_robo.t_) + fw_p_;
   state_robot.time = imu.secs;
-  state_robot.R = new_R.R_;
   state_robot.p = new_p;
   // todo: v, w, a
 
@@ -278,7 +281,7 @@ bool ESKF::Predict(const IMUData& imu) {
   global_acc_ = R_.R() * acc + g_;
   p_ = p_ + v_ * dt + 0.5 * global_acc_ * dt * dt;
   v_ = v_ + global_acc_ * dt;
-  R_ = R_ * SO3::Exp(body_omega_, dt);
+  R_ = NormalizeRotation(R_ * SO3::Exp(body_omega_, dt));
 
   last_imu_time_ = imu.secs;
   last_imu_ = imu;

@@ -28,7 +28,7 @@ namespace LI2Sup{
 class SuperLIO{
 public:
   SuperLIO(){};
-  ~SuperLIO(){};
+  virtual ~SuperLIO(){};
 
   void setROSWrapper(const ROSWrapper::Ptr& wrapper){
     data_wrapper_ = wrapper;
@@ -82,6 +82,8 @@ protected:
   BASIC::V3 init_mean_acce_ = BASIC::V3::Zero();
   std::vector<DynamicState> propagate_states_;
   BASIC::CloudPtr scan_undistort_full_;
+  BASIC::VV3 scan_ray_origins_imu_;
+  std::vector<uint8_t> scan_undistort_valid_;
   BASIC::CloudPtr ds_undistort_;
   BASIC::CloudPtr point_map_, world_pc_, ds_world_;
   int frame_num_ = 0;
@@ -90,8 +92,10 @@ protected:
 
   std::size_t effect_knn_num_ = 0;
   BASIC::VV3 points_world_v3_, points_body_v3_;
-  alignas(64) bool effect_mask_[20000] = {false};
-  alignas(64) bool effect_knn_mask_[20000] = {false};
+  std::vector<uint8_t> effect_mask_;
+  std::vector<uint8_t> effect_knn_mask_;
+  std::vector<uint8_t> effect_base_mask_;
+  std::vector<float> effect_errors_;
   std::vector<int> effect_knn_idxs_;
   std::vector<std::pair<BASIC::M6, BASIC::V6>> H_R_;
   std::vector<std::array<double, 4>> abcd_vec_;

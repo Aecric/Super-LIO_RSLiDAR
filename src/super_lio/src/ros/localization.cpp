@@ -131,6 +131,10 @@ void ROSWrapper::setupLocalization() {
   m.min_matched_points = declare_parameter<int>("map_update.min_matched_points", m.min_matched_points);
   m.min_base_ratio = declare_parameter<double>("map_update.min_base_ratio", m.min_base_ratio);
   m.min_base_matched = declare_parameter<int>("map_update.min_base_matched", m.min_base_matched);
+  m.max_match_rmse = declare_parameter<double>("map_update.max_match_rmse", m.max_match_rmse);
+  m.min_base_wall_matched = declare_parameter<int>("map_update.min_base_wall_matched", m.min_base_wall_matched);
+  m.min_wall_eig = declare_parameter<double>("map_update.min_wall_eig", m.min_wall_eig);
+  m.min_wall_anisotropy = declare_parameter<double>("map_update.min_wall_anisotropy", m.min_wall_anisotropy);
   m.max_speed = declare_parameter<double>("map_update.max_speed", m.max_speed);
   m.max_angular_vel = declare_parameter<double>("map_update.max_angular_vel", m.max_angular_vel);
   m.pause_during_driverseat = declare_parameter<bool>("map_update.pause_during_driverseat", m.pause_during_driverseat);
@@ -147,13 +151,22 @@ void ROSWrapper::setupLocalization() {
   m.carve_confirm_misses = declare_parameter<int>("map_update.carve_confirm_misses", m.carve_confirm_misses);
   m.carve_added_misses = declare_parameter<int>("map_update.carve_added_misses", m.carve_added_misses);
   m.carve_margin = declare_parameter<double>("map_update.carve_margin", m.carve_margin);
+  m.carve_min_margin = declare_parameter<double>("map_update.carve_min_margin", m.carve_min_margin);
   m.carve_ray_radius = declare_parameter<double>("map_update.carve_ray_radius", m.carve_ray_radius);
   m.carve_min_baseline = declare_parameter<double>("map_update.carve_min_baseline", m.carve_min_baseline);
   m.pending_ttl_sec = declare_parameter<double>("map_update.pending_ttl_sec", m.pending_ttl_sec);
+  m.pending_add_ttl_sec = declare_parameter<double>("map_update.pending_add_ttl_sec", m.pending_add_ttl_sec);
+  m.carve_miss_ttl_sec = declare_parameter<double>("map_update.carve_miss_ttl_sec", m.carve_miss_ttl_sec);
+  m.min_points_per_voxel = declare_parameter<int>("map_update.min_points_per_voxel", m.min_points_per_voxel);
+  m.close_density_range = declare_parameter<double>("map_update.close_density_range", m.close_density_range);
+  m.require_neighbor_support = declare_parameter<bool>("map_update.require_neighbor_support", m.require_neighbor_support);
+  m.clean_l0_floating_noise = declare_parameter<bool>("map_update.clean_l0_floating_noise", m.clean_l0_floating_noise);
+  m.quarantine_sec = declare_parameter<double>("map_update.quarantine_sec", m.quarantine_sec);
   m.min_changed_voxels = declare_parameter<int>("map_update.min_changed_voxels", m.min_changed_voxels);
   m.min_cluster_voxels = declare_parameter<int>("map_update.min_cluster_voxels", m.min_cluster_voxels);
   m.commit_cooldown_sec = declare_parameter<double>("map_update.commit_cooldown_sec", m.commit_cooldown_sec);
   m.max_commit_defer_sec = declare_parameter<double>("map_update.max_commit_defer_sec", m.max_commit_defer_sec);
+  m.max_uncommitted_age_sec = declare_parameter<double>("map_update.max_uncommitted_age_sec", m.max_uncommitted_age_sec);
   m.pgm.enable = declare_parameter<bool>("map_update.pgm.enable", m.pgm.enable);
   m.pgm.create_if_missing = declare_parameter<bool>("map_update.pgm.create_if_missing", m.pgm.create_if_missing);
   m.pgm.resolution = declare_parameter<double>("map_update.pgm.resolution", m.pgm.resolution);
@@ -167,15 +180,20 @@ void ROSWrapper::setupLocalization() {
       (m.kf_trans_thresh >= 0 && m.kf_rot_thresh_deg >= 0 &&
        m.min_match_ratio >= 0 && m.min_match_ratio <= 1 && m.min_matched_points >= 10 &&
        m.min_base_ratio >= 0 && m.min_base_ratio <= 1 && m.min_base_matched >= 5 &&
+       m.max_match_rmse > 0 && m.min_base_wall_matched >= 0 &&
+       m.min_wall_eig >= 0 && m.min_wall_anisotropy >= 0 && m.min_wall_anisotropy <= 0.5 &&
        m.max_speed > 0 && m.max_angular_vel > 0 && m.vehicle_exclude_margin >= 0 &&
        m.ground_grid_res >= 0.2 && m.max_floor_variation > 0 && m.obs_z_min < m.obs_z_max &&
        m.min_range >= 0.1 && m.max_add_range > m.min_range && m.max_carve_range > m.min_range &&
        m.confirm_hits >= 1 && m.confirm_min_age_sec >= 0 &&
        m.carve_confirm_misses >= 1 && m.carve_added_misses >= 1 &&
-       m.carve_margin > 0 && m.carve_ray_radius > 0 && m.carve_min_baseline >= 0 &&
-       m.pending_ttl_sec >= 0 &&
+       m.carve_margin > 0 && m.carve_min_margin > 0 && m.carve_min_margin <= m.carve_margin &&
+       m.carve_ray_radius > 0 && m.carve_min_baseline >= 0 &&
+       m.pending_ttl_sec >= 0 && m.pending_add_ttl_sec >= 0 && m.carve_miss_ttl_sec >= 0 &&
+       m.min_points_per_voxel >= 1 && m.close_density_range >= 0 && m.quarantine_sec >= 0 &&
        m.min_changed_voxels >= 1 && m.min_cluster_voxels >= 1 &&
        m.commit_cooldown_sec >= 0 && m.max_commit_defer_sec >= 0 &&
+       m.max_uncommitted_age_sec >= 0 &&
        (!m.pgm.enable || (m.pgm.resolution > 0 && m.pgm.z_min < m.pgm.z_max)));
   if (!map_update_ok || r.cold_start.max_attempts < 0 || !kiss_voxels_ok ||
       r.still.cmd_hold_sec < 0 || r.still.max_gyro_mean <= 0 || r.still.max_gyro_std <= 0 ||

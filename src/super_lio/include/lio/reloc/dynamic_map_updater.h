@@ -58,7 +58,14 @@ public:
     std::size_t ds_size = 0;
     std::size_t matched = 0;
     std::size_t base_matched = 0;
+    bool observability_checked = false;
+    double match_rmse = 0.0;
+    int base_wall_matched = 0;
+    double wall_min_eigenvalue = 0.0;
+    double wall_anisotropy = 0.0;
     const BASIC::PointCloudType* scan_undistort_imu = nullptr;
+    const BASIC::VV3* scan_ray_origins_imu = nullptr;
+    const std::vector<uint8_t>* scan_undistort_valid = nullptr;
     ExcludeFn in_vehicle_zone;
   };
 
@@ -92,6 +99,12 @@ public:
   /// Initializes L0 immutable base map and builds the adaptive 2D ground Z grid.
   void setBaseMap(const BASIC::CloudPtr& base_map);
 
+  /// If `<map_dir>/patch/<stem>.origin.pcd` exists from a prior session, loads the true factory
+  /// L0 map into `base_map_`, restores the L1 patch selected by the PCD header (or legacy state),
+  /// and outputs `effective_map` so L1 points never masquerade as L0 anchors across restarts.
+  /// On failure a null effective_map indicates that the selected snapshot cannot be restored.
+  bool restorePersistedSession(BASIC::CloudPtr& effective_map);
+
   /// Adaptive local ground height at (x, y) in map frame (supports negative / sloped ground).
   float estimateGroundZ(float x, float y) const;
 
@@ -114,10 +127,12 @@ public:
   bool pollCommitResult(CommitResult& out);
 
   /// Synchronously finishes any in-flight commit and persists uncommitted large changes
-  /// (if threshold met). When `rebuild_reloc_targets` is true and `out_result` is non-null,
-  /// populates `*out_result` with the latest unapplied CommitResult so live relocalization
-  /// targets, `/pcdmap`, and Nav2 stay synchronized (e.g. on standby).
-  bool flushSyncIfNeeded(bool rebuild_reloc_targets = false, CommitResult* out_result = nullptr);
+  /// (if threshold met, or unconditionally when `force_all_dirty` is true on clean shutdown).
+  /// When `rebuild_reloc_targets` is true and `out_result` is non-null, populates `*out_result`
+  /// with the latest unapplied CommitResult so live relocalization targets, `/pcdmap`, and Nav2
+  /// stay synchronized (e.g. on standby).
+  bool flushSyncIfNeeded(bool rebuild_reloc_targets = false, CommitResult* out_result = nullptr,
+                         bool force_all_dirty = false);
 
   /// Restores disk global.pcd + map.pgm from `<map_dir>/patch/*.origin.*` and resets L0/L1.
   /// Outputs `restored_map` (the clean origin L0 cloud) and human-readable `message`.
@@ -128,7 +143,12 @@ public:
   BASIC::CloudPtr buildPatchDebugCloud() const;
 
   std::size_t addedCount() const { return added_voxels_.size(); }
-  std::size_t removedCount() const { return removed_subvoxels_.size(); }
+  std::size_t removedCount() const {
+    return removed_subvoxels_.size() + partial_carved_l0_voxels_.size();
+  }
+  std::size_t quarantinedCount() const {
+    return quarantined_adds_.size() + quarantined_carves_.size();
+  }
 
 private:
   struct GroundGrid {
@@ -140,6 +160,12 @@ private:
     float query(float x, float y) const;
   };
 
+  struct L0FineSample {
+    FineKey sample_key = FineKey::Zero();  // 0.10 m fine grid key
+    BASIC::V3 centroid = BASIC::V3::Zero();
+    int count = 0;
+  };
+
   struct AddedVoxel {
     std::uint64_t revision = 0;
     BASIC::V3 centroid = BASIC::V3::Zero();
@@ -148,9 +174,17 @@ private:
 
   struct PendingAdd {
     BASIC::V3 mean_pt = BASIC::V3::Zero();
+    BASIC::V3 m2_pt = BASIC::V3::Zero();
+    BASIC::V3 first_origin = BASIC::V3::Zero();
+    float max_baseline = 0.0f;
     BASIC::VV3 fine_points;
     int hits = 0;
+    int early_hits = 0;
+    int recent_hits = 0;
     int misses = 0;
+    int consecutive_misses = 0;
+    BASIC::V3 miss_first_origin = BASIC::V3::Zero();
+    float miss_max_baseline = 0.0f;
     double first_stamp = 0.0;
     double last_stamp = 0.0;
   };
@@ -162,16 +196,58 @@ private:
     double last_stamp = 0.0;
   };
 
+  struct QuarantinedAdd {
+    std::uint64_t epoch = 0;
+    double confirmed_stamp = 0.0;
+    BASIC::V3 centroid = BASIC::V3::Zero();
+    BASIC::VV3 fine_points;
+    int post_kf_count = 0;
+  };
+
+  struct QuarantinedCarve {
+    std::uint64_t epoch = 0;
+    double confirmed_stamp = 0.0;
+    FineKey sub_key = FineKey::Zero();
+    FineKey fine_sample_key = FineKey::Zero();
+    bool whole_subvoxel = true;
+    bool is_base = false;
+    int post_kf_count = 0;
+  };
+
+  struct CarveKey {
+    FineKey sub_key;
+    FineKey sample_key;
+    bool whole_subvoxel = false;
+
+    bool operator==(const CarveKey& other) const {
+      return sub_key == other.sub_key && sample_key == other.sample_key &&
+             whole_subvoxel == other.whole_subvoxel;
+    }
+  };
+
+  struct CarveKeyHash {
+    std::size_t operator()(const CarveKey& key) const noexcept {
+      return FineKeyHash{}(key.sub_key) ^ (FineKeyHash{}(key.sample_key) << 1) ^
+             static_cast<std::size_t>(key.whole_subvoxel);
+    }
+  };
+
+  using RemovedSamples = std::unordered_set<CarveKey, CarveKeyHash>;
+
   struct CommitJob {
     std::uint64_t generation = 0;
     std::string map_dir;
     std::string map_name;
     RelocOptions options;
     BASIC::CloudPtr base_map;
+    std::uint64_t base_fingerprint = 0;
     GroundGrid ground_grid;
+    float sub_resolution = 0.25f;
     float sub_inv_resolution = 4.0f;
+    std::unordered_set<FineKey, FineKeyHash> l0_noise_filtered_keys;
     std::unordered_map<FineKey, AddedVoxel, FineKeyHash> added_voxels;
     std::unordered_set<FineKey, FineKeyHash> removed_subvoxels;
+    RemovedSamples removed_l0_fine_keys;
     std::unordered_set<FineKey, FineKeyHash> newly_occupied;
     std::unordered_set<FineKey, FineKeyHash> newly_cleared;
     bool sync_pcd = true;
@@ -179,6 +255,15 @@ private:
   };
 
   void buildGroundGrid(const BASIC::PointCloudType& cloud);
+  void detectInitialL0FloatingNoise();
+  bool recomputeSurvivingL0Centroid(const FineKey& fk, BASIC::V3& out_centroid) const;
+  bool applyConfirmedAddition(const FineKey& fk, const BASIC::V3& centroid,
+                              BASIC::VV3 fine_pts, OctVoxMapType& ivox);
+  bool applyConfirmedCarve(const QuarantinedCarve& qc, OctVoxMapType& ivox,
+                           std::vector<FineKey>& carved_subvoxels);
+  bool prunePostCarveOrphans(const std::vector<FineKey>& seed_subvoxels,
+                             const std::unordered_set<FineKey, FineKeyHash>& direct_hit_keys,
+                             OctVoxMapType& ivox);
   void computeDirtySets(std::unordered_set<FineKey, FineKeyHash>& newly_occupied,
                         std::unordered_set<FineKey, FineKeyHash>& newly_cleared) const;
   std::size_t computeMaxClusterSize(const std::unordered_set<FineKey, FineKeyHash>& a,
@@ -190,7 +275,9 @@ private:
   static BASIC::CloudPtr synthesizePersistentMap(const CommitJob& job);
   static bool ensureOriginBackup(const std::string& map_dir, const std::string& map_name);
   static bool writePcdAtomic(const std::string& map_dir, const std::string& target_path,
-                             const BASIC::PointCloudType& cloud);
+                             const BASIC::PointCloudType& cloud, const char* marker);
+  static bool writePatchStateAtomic(const CommitJob& job, const std::string& path);
+  bool loadPatchStateFile(const std::string& src, std::uint64_t expected_fp, std::size_t expected_pts);
 
   /// Outcome of syncing `map.pgm`/`map.yaml` for one commit. `kFailed` means the files exist
   /// (or were to be generated) but could not be written, so the dirty cells must be retried.
@@ -206,20 +293,31 @@ private:
   float sub_inv_resolution_ = 4.0f;
 
   BASIC::CloudPtr base_map_;
+  std::uint64_t base_fingerprint_ = 0;
   std::unordered_map<FineKey, BASIC::V3, FineKeyHash> l0_centroids_;
+  std::unordered_map<FineKey, std::vector<L0FineSample>, FineKeyHash> l0_fine_samples_;
   /// L0 sub-voxels containing at least one point in the locked ground/upper-wall band.
   /// These are never carved, even when `ivox` stores an in-band representative.
   std::unordered_set<FineKey, FineKeyHash> l0_protected_keys_;
+  /// Isolated mid-air 1-2 voxel L0 noise islands pruned on base-map load when enabled.
+  std::unordered_set<FineKey, FineKeyHash> l0_noise_filtered_keys_;
   GroundGrid ground_grid_;
 
   // L1 persistent patch state (mutated only on main tracking thread).
+  std::uint64_t tracking_epoch_ = 1;
   std::uint64_t next_voxel_revision_ = 0;
   std::unordered_map<FineKey, AddedVoxel, FineKeyHash> added_voxels_;
   std::unordered_set<FineKey, FineKeyHash> removed_subvoxels_;
+  RemovedSamples removed_l0_fine_keys_;
+  std::unordered_map<FineKey, std::uint64_t, FineKeyHash> partial_carved_l0_voxels_;
 
-  // Online multi-keyframe evidence accumulators.
+  // Online multi-keyframe evidence accumulators & pre-L1 quarantine buffers.
   std::unordered_map<FineKey, PendingAdd, FineKeyHash> pending_add_;
   std::unordered_map<FineKey, CarveMiss, FineKeyHash> carve_miss_;
+  std::unordered_map<CarveKey, CarveMiss, CarveKeyHash> carve_fine_miss_;
+  std::unordered_map<FineKey, CarveMiss, FineKeyHash> orphan_fov_miss_;
+  std::unordered_map<FineKey, QuarantinedAdd, FineKeyHash> quarantined_adds_;
+  std::unordered_map<CarveKey, QuarantinedCarve, CarveKeyHash> quarantined_carves_;
   bool has_last_kf_ = false;
   BASIC::SE3 last_kf_pose_;
   std::size_t kf_counter_ = 0;
@@ -228,8 +326,12 @@ private:
   // Commit tracking & async worker state.
   std::unordered_map<FineKey, AddedVoxel, FineKeyHash> committed_added_voxels_;
   std::unordered_set<FineKey, FineKeyHash> committed_removed_keys_;
+  RemovedSamples committed_removed_fine_keys_;
+  std::unordered_map<FineKey, std::uint64_t, FineKeyHash> committed_partial_l0_voxels_;
   std::unordered_map<FineKey, AddedVoxel, FineKeyHash> inflight_added_snapshot_;
   std::unordered_set<FineKey, FineKeyHash> inflight_removed_snapshot_;
+  RemovedSamples inflight_removed_fine_snapshot_;
+  std::unordered_map<FineKey, std::uint64_t, FineKeyHash> inflight_partial_l0_snapshot_;
   // Occupancy-map dirty cells deferred after a transient syncPgmMap() write failure.
   // Tracked independently from committed PCD keys so PCD writes and removals never stall.
   std::unordered_set<FineKey, FineKeyHash> pgm_retry_occupied_;

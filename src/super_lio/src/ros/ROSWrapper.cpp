@@ -561,28 +561,38 @@ void ROSWrapper::imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg){
 
 
 void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg){
-  if(msg->point_num < 10) return;
+  const std::size_t ptsize = std::min<std::size_t>(msg->point_num, msg->points.size());
+  if(ptsize < 10) return;
   if(!msg->header.frame_id.empty()) lidar_frame_id_ = msg->header.frame_id;
   last_lidar_received_ = now().seconds();
   LidarData lidar_data;
-  std::size_t ptsize = msg->point_num;
+  const std::size_t step = static_cast<std::size_t>(std::max(1, g_filter_rate));
   lidar_data.pc.reset(new pcl::PointCloud<LI2Sup::PointXTZIT>());
-  lidar_data.pc->reserve(ptsize / g_filter_rate + 1);
+  lidar_data.pc->reserve(ptsize / step + 1);
 
-  double offset_time = 0.0;
-  for(std::size_t _i = 0; _i < ptsize; _i += g_filter_rate){
-    auto& pt = msg->points[_i];
-    auto tag = pt.tag & 0x30;
-    if (tag == 0x10 || tag == 0x00){
-      auto dis = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+  double max_offset_time = 0.0;
+  for(std::size_t _i = 0; _i < ptsize; _i += step){
+    const auto& pt = msg->points[_i];
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+    // Bits [5:4]: spatial/veil noise; bits [3:2]: intensity/blooming/atmospheric noise.
+    const uint8_t spatial_tag = pt.tag & 0x30;
+    const uint8_t intensity_tag = pt.tag & 0x0C;
+    if ((spatial_tag == 0x10 || spatial_tag == 0x00) && intensity_tag == 0x00){
+      const double dis = static_cast<double>(pt.x) * pt.x +
+                         static_cast<double>(pt.y) * pt.y +
+                         static_cast<double>(pt.z) * pt.z;
       if(dis > g_blind2 && dis < g_maxrange2){
-        offset_time = pt.offset_time * 1e-9;
-        lidar_data.pc->emplace_back(pt.x, pt.y, pt.z, pt.reflectivity, offset_time);
+        const double offset_time = static_cast<double>(pt.offset_time) * 1e-9;
+        if (std::isfinite(offset_time) && offset_time >= 0.0) {
+          max_offset_time = std::max(max_offset_time, offset_time);
+          lidar_data.pc->emplace_back(pt.x, pt.y, pt.z, pt.reflectivity, offset_time);
+        }
       }
     }
   }
+  if (lidar_data.pc->empty()) return;
   lidar_data.start_time = stampToSec(msg->header.stamp);
-  lidar_data.end_time   = lidar_data.start_time + offset_time;
+  lidar_data.end_time   = lidar_data.start_time + max_offset_time;
   lidar_buffer_.push_back(lidar_data);
 }
 
