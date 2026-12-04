@@ -200,6 +200,10 @@
     map_update.min_matched_points: 30
     map_update.min_base_ratio: 0.50           # fraction of matched points anchored on L0 base map
     map_update.min_base_matched: 20
+    map_update.max_match_rmse: 0.08           # m max point-to-plane RMSE on L0 anchors
+    map_update.min_base_wall_matched: 12      # min L0 vertical wall/pillar matches (excludes floor)
+    map_update.min_wall_eig: 2.5              # min 2D horizontal L0 wall normal eigenvalue
+    map_update.min_wall_anisotropy: 0.06      # freezes L1 updates in degenerate parallel corridors
     map_update.max_speed: 1.5                 # m/s
     map_update.max_angular_vel: 0.6           # rad/s
     map_update.pause_during_driverseat: true  # freeze L1 updates while /driverseat_in collects
@@ -207,26 +211,35 @@
     # Adaptive 2D local ground Z grid (handles negative / sloped ground automatically).
     map_update.ground_grid_res: 1.5           # m XY cell size for floor height estimation
     map_update.max_floor_variation: 1.5       # m max floor ramp range around global floor mode
-    map_update.obs_z_min: 0.10                # m above local floor (below: L0 ground locked)
-    map_update.obs_z_max: 2.00                # m above local floor (above: L0 upper walls locked)
-    # Multi-keyframe addition & real-return raycast carving.
+    map_update.obs_z_min: 0.12                # m above local floor (below: L0 ground locked)
+    map_update.obs_z_max: 2.05                # m above local floor (covers 0.30-2.00 m dynamic objects)
+    # Multi-keyframe addition & real-return 3D DDA raycast carving.
     map_update.min_range: 1.0                 # m from LiDAR optical center
     map_update.max_add_range: 8.0             # m max range to confirm added static objects
     map_update.max_carve_range: 9.0           # m max ray traversal for carving removed objects
-    map_update.confirm_hits: 5                # distinct keyframes to confirm a new sub-voxel
-    map_update.confirm_min_age_sec: 2.0       # s min timespan to filter walking people / carts
-    map_update.carve_confirm_misses: 8        # distinct keyframes to carve an L0 sub-voxel
-    map_update.carve_added_misses: 5          # distinct keyframes to carve an L1-added sub-voxel
-    map_update.carve_margin: 0.35             # m safety margin before distant surface return
-    map_update.carve_ray_radius: 0.12         # m max perpendicular distance from ray to centroid
+    map_update.confirm_hits: 6                # distinct keyframes to confirm a new sub-voxel
+    map_update.confirm_min_age_sec: 300.0     # s (5 min) dwell span to reject stationary people/carts
+    map_update.carve_confirm_misses: 6        # distinct keyframes to carve an L0 obstacle sample
+    map_update.carve_added_misses: 4          # distinct keyframes to carve an L1-added sample
+    map_update.carve_margin: 0.30             # m fallback safety margin before non-planar return
+    map_update.carve_min_margin: 0.10         # m tight normal-incidence margin on planar walls/boards
+    map_update.carve_ray_radius: 0.12         # m max perpendicular distance from ray to stored sample
     map_update.carve_min_baseline: 0.25       # m min sensor baseline across carving views
-    map_update.pending_ttl_sec: 30.0          # s expire stale unconfirmed candidates
+    map_update.pending_ttl_sec: 30.0          # s fallback TTL
+    map_update.pending_add_ttl_sec: 900.0     # s (15 min) revisit TTL supporting 5-min confirmation
+    map_update.carve_miss_ttl_sec: 180.0      # s (3 min) multi-pass TTL for sparse upper-FOV carving
+    map_update.min_points_per_voxel: 1        # per-scan min points after Livox filter_rate decimation
+    map_update.close_density_range: 4.5       # m
+    map_update.require_neighbor_support: true # block isolated mid-air floating noise from entering L1
+    map_update.clean_l0_floating_noise: true  # clean isolated mid-air 1-2 voxel noise islands in L0
+    map_update.quarantine_sec: 8.0            # s quarantine before mutating ivox/L1 (rolled back on LOST)
     # Large-update background persistence (backups factory map to <map_path>/patch/*.origin.*,
-    # atomically updates global.pcd + map.pgm, and swaps NDT/GenZ/FC/KISS targets).
+    # persists L1 patch state across restarts, atomically updates global.pcd + map.pgm).
     map_update.min_changed_voxels: 40         # total dirty 0.25 m sub-voxels (added + carved)
     map_update.min_cluster_voxels: 16         # OR single connected dirty cluster (~1 m^2 object)
     map_update.commit_cooldown_sec: 30.0      # s min interval between background commits
     map_update.max_commit_defer_sec: 20.0     # s wait up to this long for standstill before commit
+    map_update.max_uncommitted_age_sec: 60.0  # s flush aged small outlier erasures when standing still
     map_update.pgm.enable: true
     map_update.pgm.create_if_missing: true
     map_update.pgm.resolution: 0.05           # m/px when creating a new map.pgm

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -12,6 +13,7 @@
 #include <sstream>
 
 #include <glog/logging.h>
+#include <Eigen/Eigenvalues>
 #include <pcl/common/io.h>
 #include <pcl/filters/filter.h>
 #include <pcl/io/pcd_io.h>
@@ -45,6 +47,80 @@ fs::path originPcdPath(const std::string& map_dir, const std::string& map_name) 
   const std::string ext = p.extension().string().empty() ? ".pcd" : p.extension().string();
   return patchDirPath(map_dir) / (stem + ".origin" + ext);
 }
+
+fs::path patchStatePath(const std::string& map_dir, const std::string& map_name) {
+  const fs::path p(map_name);
+  const std::string stem = p.stem().string().empty() ? "global" : p.stem().string();
+  return patchDirPath(map_dir) / (stem + ".patch.bin");
+}
+
+// The PCD rename publishes both files. Until then the previous PCD still
+// selects its own patch, including on a process restart between renames.
+enum class PatchSlot { legacy, a, b };
+constexpr char kSlotA[] = "# Super-LIO patch A";
+constexpr char kSlotB[] = "# Super-LIO patch B";
+
+bool readPatchSlot(const fs::path& pcd, PatchSlot& slot) {
+  std::ifstream input(pcd, std::ios::binary);
+  std::string line;
+  if (!std::getline(input, line)) return false;
+  line.erase(line.find_last_not_of(" \r") + 1);
+  if (line == kSlotA) slot = PatchSlot::a;
+  else if (line == kSlotB) slot = PatchSlot::b;
+  else slot = PatchSlot::legacy;
+  return true;
+}
+
+fs::path selectedPatchPath(const std::string& dir, const std::string& name, PatchSlot slot) {
+  auto path = patchStatePath(dir, name);
+  if (slot == PatchSlot::a) path += ".a";
+  if (slot == PatchSlot::b) path += ".b";
+  return path;
+}
+
+Eigen::Vector3i toFineSampleKey(const V3& pt) {
+  return (pt * kFineSampleInvRes).array().floor().cast<int>();
+}
+
+std::uint64_t fnv1aUpdate(std::uint64_t h, const void* data, std::size_t len) noexcept {
+  const auto* bytes = static_cast<const std::uint8_t*>(data);
+  for (std::size_t i = 0; i < len; ++i) {
+    h ^= static_cast<std::uint64_t>(bytes[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+std::uint64_t computeCloudFingerprint(const PointCloudType& cloud) noexcept {
+  std::uint64_t h = 14695981039346656037ull;
+  const std::uint64_t count = cloud.points.size();
+  h = fnv1aUpdate(h, &count, sizeof(count));
+  for (const auto& pt : cloud.points) {
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+    h = fnv1aUpdate(h, &pt.x, sizeof(float));
+    h = fnv1aUpdate(h, &pt.y, sizeof(float));
+    h = fnv1aUpdate(h, &pt.z, sizeof(float));
+  }
+  return h;
+}
+
+struct RayBucketKey {
+  int az = 0;
+  int el = 0;
+  int depth_band = 0;
+  bool operator==(const RayBucketKey& o) const noexcept {
+    return az == o.az && el == o.el && depth_band == o.depth_band;
+  }
+};
+
+struct RayBucketHash {
+  std::size_t operator()(const RayBucketKey& k) const noexcept {
+    std::size_t h = static_cast<std::size_t>(static_cast<uint32_t>(k.az)) * 73856093u;
+    h ^= static_cast<std::size_t>(static_cast<uint32_t>(k.el)) * 19349663u;
+    h ^= static_cast<std::size_t>(static_cast<uint32_t>(k.depth_band)) * 83492791u;
+    return h;
+  }
+};
 
 bool replaceFileAtomic(const fs::path& tmp, const fs::path& dst) {
   std::error_code rename_ec;
@@ -289,9 +365,8 @@ bool writePgmAtomic(const fs::path& tmp_dir, const fs::path& dst_path, const Pgm
     ofs << "P5\n" << img.width << " " << img.height << "\n255\n";
     ofs.write(reinterpret_cast<const char*>(img.pixels.data()),
               static_cast<std::streamsize>(img.pixels.size()));
-    ofs.flush();
+    ofs.close();
     if (!ofs.good()) {
-      ofs.close();
       std::error_code rm_ec;
       fs::remove(tmp, rm_ec);
       return false;
@@ -317,9 +392,8 @@ bool writeMapYamlAtomic(const fs::path& tmp_dir, const fs::path& yaml_path,
     ofs << "negate: 0\n";
     ofs << "occupied_thresh: 0.65\n";
     ofs << "free_thresh: 0.25\n";
-    ofs.flush();
+    ofs.close();
     if (!ofs.good()) {
-      ofs.close();
       std::error_code rm_ec;
       fs::remove(tmp, rm_ec);
       return false;
@@ -379,12 +453,18 @@ void DynamicMapUpdater::setBaseMap(const CloudPtr& base_map) {
   }
 
   l0_centroids_.clear();
+  l0_fine_samples_.clear();
   l0_protected_keys_.clear();
+  l0_noise_filtered_keys_.clear();
+  base_fingerprint_ = 0;
   if (!base_map_ || base_map_->empty()) return;
+
+  base_fingerprint_ = computeCloudFingerprint(*base_map_);
 
   struct Accum {
     V3 sum = V3::Zero();
     int count = 0;
+    std::unordered_map<FineKey, std::pair<V3, int>, FineKeyHash> fine_bins;
   };
   std::unordered_map<FineKey, Accum, FineKeyHash> acc;
   acc.reserve(base_map_->size() / 2 + 16);
@@ -395,10 +475,21 @@ void DynamicMapUpdater::setBaseMap(const CloudPtr& base_map) {
     auto& a = acc[fk];
     a.sum += v;
     a.count += 1;
+    const FineKey sk = toFineSampleKey(v);
+    auto& fb = a.fine_bins.try_emplace(sk, V3::Zero(), 0).first->second;
+    fb.first += v;
+    fb.second += 1;
   }
   l0_centroids_.reserve(acc.size());
+  l0_fine_samples_.reserve(acc.size());
   for (const auto& [fk, a] : acc) {
     l0_centroids_.emplace(fk, a.sum / static_cast<scalar>(a.count));
+    std::vector<L0FineSample> samples;
+    samples.reserve(a.fine_bins.size());
+    for (const auto& [sk, sc] : a.fine_bins) {
+      samples.push_back(L0FineSample{sk, sc.first / static_cast<scalar>(sc.second), sc.second});
+    }
+    l0_fine_samples_.emplace(fk, std::move(samples));
   }
 
   buildGroundGrid(*base_map_);
@@ -420,10 +511,94 @@ void DynamicMapUpdater::setBaseMap(const CloudPtr& base_map) {
     }
   }
 
+  detectInitialL0FloatingNoise();
+
   LOG(INFO) << " ---> [MapUpdate] L0 base sub-voxels=" << l0_centroids_.size()
             << ", locked=" << l0_protected_keys_.size()
+            << ", l0_floating_pruned=" << l0_noise_filtered_keys_.size()
             << ", adaptive global floor z=" << ground_grid_.global_ground_z
             << " m (cells=" << ground_grid_.cells.size() << ")";
+}
+
+void DynamicMapUpdater::detectInitialL0FloatingNoise() {
+  l0_noise_filtered_keys_.clear();
+  if (!options_.map_update.clean_l0_floating_noise || !base_map_ || base_map_->size() < 50) {
+    return;
+  }
+
+  const float min_h = std::max(0.35f, static_cast<float>(options_.map_update.obs_z_min) + 0.20f);
+  const float max_h = static_cast<float>(options_.map_update.obs_z_max) - 0.15f;
+  if (min_h >= max_h) return;
+
+  std::unordered_set<FineKey, FineKeyHash> visited;
+  visited.reserve(l0_centroids_.size());
+  std::queue<FineKey> q;
+  std::vector<FineKey> comp;
+
+  for (const auto& [seed, seed_pt] : l0_centroids_) {
+    if (l0_protected_keys_.count(seed) || !visited.insert(seed).second) continue;
+    comp.clear();
+    bool touches_protected_or_large = false;
+    int total_raw_pts = 0;
+
+    q.push(seed);
+    while (!q.empty()) {
+      const FineKey cur = q.front();
+      q.pop();
+      comp.push_back(cur);
+      if (comp.size() > 2) touches_protected_or_large = true;
+
+      if (auto fit = l0_fine_samples_.find(cur); fit != l0_fine_samples_.end()) {
+        for (const auto& s : fit->second) total_raw_pts += s.count;
+      }
+
+      const auto cit = l0_centroids_.find(cur);
+      if (cit != l0_centroids_.end()) {
+        const float h = static_cast<float>(cit->second.z()) -
+                        estimateGroundZ(static_cast<float>(cit->second.x()),
+                                        static_cast<float>(cit->second.y()));
+        if (h < min_h || h > max_h) touches_protected_or_large = true;
+      }
+
+      for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dz = -1; dz <= 1; ++dz) {
+            if (dx == 0 && dy == 0 && dz == 0) continue;
+            const FineKey nb(cur.x() + dx, cur.y() + dy, cur.z() + dz);
+            if (l0_protected_keys_.count(nb)) {
+              touches_protected_or_large = true;
+              continue;
+            }
+            if (l0_centroids_.count(nb) && visited.insert(nb).second) {
+              q.push(nb);
+            }
+          }
+        }
+      }
+    }
+
+    if (!touches_protected_or_large && comp.size() <= 2 && total_raw_pts <= 6) {
+      for (const auto& fk : comp) {
+        l0_noise_filtered_keys_.insert(fk);
+      }
+    }
+  }
+}
+
+bool DynamicMapUpdater::recomputeSurvivingL0Centroid(const FineKey& fk, V3& out_centroid) const {
+  if (removed_subvoxels_.count(fk) || l0_noise_filtered_keys_.count(fk)) return false;
+  auto it = l0_fine_samples_.find(fk);
+  if (it == l0_fine_samples_.end() || it->second.empty()) return false;
+  V3 weighted_sum = V3::Zero();
+  int total_cnt = 0;
+  for (const auto& s : it->second) {
+    if (removed_l0_fine_keys_.count(s.sample_key)) continue;
+    weighted_sum += s.centroid * static_cast<scalar>(s.count);
+    total_cnt += s.count;
+  }
+  if (total_cnt <= 0) return false;
+  out_centroid = weighted_sum / static_cast<scalar>(total_cnt);
+  return true;
 }
 
 void DynamicMapUpdater::buildGroundGrid(const PointCloudType& cloud) {
@@ -606,10 +781,20 @@ void DynamicMapUpdater::populateIndex(OctVoxMapType& ivox, const VV3& transient_
       const V3 v(pt.x, pt.y, pt.z);
       if (!v.allFinite()) continue;
       const FineKey fk = ivox.toFineKey(v);
-      if (removed_subvoxels_.count(fk)) continue;
+      if (removed_subvoxels_.count(fk) || l0_noise_filtered_keys_.count(fk)) continue;
+      if (!removed_l0_fine_keys_.empty() && removed_l0_fine_keys_.count(toFineSampleKey(v))) {
+        continue;
+      }
       base_pts.push_back(v);
     }
     ivox.insertBase(base_pts);
+    for (const auto& [fk, rev] : partial_carved_l0_voxels_) {
+      if (added_voxels_.count(fk)) continue;
+      V3 surv = V3::Zero();
+      if (recomputeSurvivingL0Centroid(fk, surv)) {
+        ivox.upsertSubVoxel(fk, surv, /*is_base=*/true);
+      }
+    }
   }
 
   for (const auto& [fk, vox] : added_voxels_) {
@@ -630,6 +815,13 @@ void DynamicMapUpdater::purgePendingInZone(const ExcludeFn& in_vehicle_zone) {
       ++it;
     }
   }
+  for (auto it = quarantined_adds_.begin(); it != quarantined_adds_.end();) {
+    if (in_vehicle_zone(it->second.centroid)) {
+      it = quarantined_adds_.erase(it);
+    } else {
+      ++it;
+    }
+  }
   for (auto it = carve_miss_.begin(); it != carve_miss_.end();) {
     const V3 approx_center = (it->first.cast<scalar>() + V3::Constant(scalar(0.5))) * sub_resolution_;
     if (in_vehicle_zone(approx_center)) {
@@ -638,33 +830,269 @@ void DynamicMapUpdater::purgePendingInZone(const ExcludeFn& in_vehicle_zone) {
       ++it;
     }
   }
+  for (auto it = carve_fine_miss_.begin(); it != carve_fine_miss_.end();) {
+    const V3 approx_center = (it->first.cast<scalar>() + V3::Constant(scalar(0.5))) * kFineSampleRes;
+    if (in_vehicle_zone(approx_center)) {
+      it = carve_fine_miss_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = quarantined_carves_.begin(); it != quarantined_carves_.end();) {
+    const V3 approx_center =
+        (it->second.sub_key.cast<scalar>() + V3::Constant(scalar(0.5))) * sub_resolution_;
+    if (in_vehicle_zone(approx_center)) {
+      it = quarantined_carves_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void DynamicMapUpdater::onTrackingReset() {
+  ++tracking_epoch_;
   pending_add_.clear();
   carve_miss_.clear();
+  carve_fine_miss_.clear();
+  orphan_fov_miss_.clear();
+  quarantined_adds_.clear();
+  quarantined_carves_.clear();
   has_last_kf_ = false;
   last_cleanup_stamp_ = -1.0;
 }
 
 void DynamicMapUpdater::cleanupStaleCandidates(double now_sec) {
-  const double ttl = options_.map_update.pending_ttl_sec;
-  if (ttl <= 0.0 || now_sec <= 0.0) return;
+  if (now_sec <= 0.0) return;
+  const auto& cfg = options_.map_update;
+  const double add_ttl = (cfg.pending_add_ttl_sec > 0.0)
+                             ? cfg.pending_add_ttl_sec
+                             : std::max(cfg.pending_ttl_sec, cfg.confirm_min_age_sec * 3.0);
+  const double carve_ttl = (cfg.carve_miss_ttl_sec > 0.0) ? cfg.carve_miss_ttl_sec : cfg.pending_ttl_sec;
   last_cleanup_stamp_ = now_sec;
-  for (auto it = pending_add_.begin(); it != pending_add_.end();) {
-    if (now_sec < it->second.last_stamp || (now_sec - it->second.last_stamp) > ttl) {
-      it = pending_add_.erase(it);
-    } else {
-      ++it;
+
+  if (add_ttl > 0.0) {
+    for (auto it = pending_add_.begin(); it != pending_add_.end();) {
+      if (now_sec < it->second.last_stamp || (now_sec - it->second.last_stamp) > add_ttl) {
+        it = pending_add_.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
-  for (auto it = carve_miss_.begin(); it != carve_miss_.end();) {
-    if (now_sec < it->second.last_stamp || (now_sec - it->second.last_stamp) > ttl) {
-      it = carve_miss_.erase(it);
-    } else {
-      ++it;
+  if (carve_ttl > 0.0) {
+    for (auto it = carve_miss_.begin(); it != carve_miss_.end();) {
+      if (now_sec < it->second.last_stamp || (now_sec - it->second.last_stamp) > carve_ttl) {
+        it = carve_miss_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = carve_fine_miss_.begin(); it != carve_fine_miss_.end();) {
+      if (now_sec < it->second.last_stamp || (now_sec - it->second.last_stamp) > carve_ttl) {
+        it = carve_fine_miss_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = orphan_fov_miss_.begin(); it != orphan_fov_miss_.end();) {
+      if (now_sec < it->second.last_stamp || (now_sec - it->second.last_stamp) > carve_ttl) {
+        it = orphan_fov_miss_.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
+}
+
+bool DynamicMapUpdater::applyConfirmedAddition(const FineKey& fk, const V3& centroid,
+                                               VV3 fine_pts, OctVoxMapType& ivox) {
+  if (fine_pts.empty()) fine_pts.push_back(centroid);
+
+  if (auto ait = added_voxels_.find(fk); ait != added_voxels_.end()) {
+    for (const auto& fp : fine_pts) {
+      mergeFineSample(ait->second.fine_points, fp);
+    }
+    V3 mean = V3::Zero();
+    for (const auto& fp : ait->second.fine_points) mean += fp;
+    ait->second.centroid = mean / static_cast<scalar>(ait->second.fine_points.size());
+    ait->second.revision = ++next_voxel_revision_;
+    ivox.upsertSubVoxel(fk, ait->second.centroid, /*is_base=*/false);
+    return true;
+  }
+
+  if (!ivox.upsertSubVoxel(fk, centroid, /*is_base=*/false)) {
+    return false;
+  }
+  AddedVoxel av;
+  av.revision = ++next_voxel_revision_;
+  av.centroid = centroid;
+  av.fine_points = std::move(fine_pts);
+  added_voxels_[fk] = std::move(av);
+  return true;
+}
+
+bool DynamicMapUpdater::applyConfirmedCarve(const QuarantinedCarve& qc, OctVoxMapType& ivox,
+                                            std::vector<FineKey>& carved_subvoxels) {
+  const FineKey& fk = qc.sub_key;
+  if (qc.whole_subvoxel) {
+    bool changed = false;
+    ivox.eraseSubVoxel(fk);
+    if (added_voxels_.erase(fk) > 0) {
+      changed = true;
+    }
+    if (qc.is_base || l0_centroids_.count(fk)) {
+      if (!l0_protected_keys_.count(fk)) {
+        if (removed_subvoxels_.insert(fk).second) changed = true;
+        partial_carved_l0_voxels_.erase(fk);
+      }
+    }
+    if (changed) carved_subvoxels.push_back(fk);
+    return changed;
+  }
+
+  // Fine 0.10 m intra-voxel sample carve (resolves old slanted board sharing a 0.25 m voxel with
+  // a new flat board or wall).
+  bool changed = false;
+  if (auto ait = added_voxels_.find(fk); ait != added_voxels_.end()) {
+    auto& fps = ait->second.fine_points;
+    const std::size_t before = fps.size();
+    fps.erase(std::remove_if(fps.begin(), fps.end(),
+                             [&](const V3& p) { return toFineSampleKey(p) == qc.fine_sample_key; }),
+              fps.end());
+    if (fps.size() != before) {
+      changed = true;
+      if (fps.empty()) {
+        added_voxels_.erase(ait);
+        V3 surv_l0 = V3::Zero();
+        if (recomputeSurvivingL0Centroid(fk, surv_l0)) {
+          ivox.upsertSubVoxel(fk, surv_l0, /*is_base=*/true);
+        } else {
+          ivox.eraseSubVoxel(fk);
+        }
+        carved_subvoxels.push_back(fk);
+      } else {
+        V3 mean = V3::Zero();
+        for (const auto& p : fps) mean += p;
+        ait->second.centroid = mean / static_cast<scalar>(fps.size());
+        ait->second.revision = ++next_voxel_revision_;
+        ivox.upsertSubVoxel(fk, ait->second.centroid, /*is_base=*/false);
+      }
+    }
+    return changed;
+  }
+
+  if (l0_centroids_.count(fk) && !l0_protected_keys_.count(fk) && !removed_subvoxels_.count(fk)) {
+    if (removed_l0_fine_keys_.insert(qc.fine_sample_key).second) {
+      changed = true;
+      V3 surv = V3::Zero();
+      if (recomputeSurvivingL0Centroid(fk, surv)) {
+        partial_carved_l0_voxels_[fk] = ++next_voxel_revision_;
+        ivox.upsertSubVoxel(fk, surv, /*is_base=*/true);
+      } else {
+        partial_carved_l0_voxels_.erase(fk);
+        removed_subvoxels_.insert(fk);
+        ivox.eraseSubVoxel(fk);
+        carved_subvoxels.push_back(fk);
+      }
+    }
+  }
+  return changed;
+}
+
+bool DynamicMapUpdater::prunePostCarveOrphans(
+    const std::vector<FineKey>& seed_subvoxels,
+    const std::unordered_set<FineKey, FineKeyHash>& direct_hit_keys,
+    OctVoxMapType& ivox) {
+  if (seed_subvoxels.empty()) return false;
+
+  const float min_orphan_h = std::max(0.35f, static_cast<float>(options_.map_update.obs_z_min) + 0.20f);
+  const float max_orphan_h = static_cast<float>(options_.map_update.obs_z_max) - 0.10f;
+  if (min_orphan_h >= max_orphan_h) return false;
+
+  std::unordered_set<FineKey, FineKeyHash> candidates;
+  for (const auto& cfk : seed_subvoxels) {
+    for (int dx = -2; dx <= 2; ++dx) {
+      for (int dy = -2; dy <= 2; ++dy) {
+        for (int dz = -2; dz <= 2; ++dz) {
+          if (dx == 0 && dy == 0 && dz == 0) continue;
+          const FineKey nb(cfk.x() + dx, cfk.y() + dy, cfk.z() + dz);
+          if (added_voxels_.count(nb) && !direct_hit_keys.count(nb)) {
+            candidates.insert(nb);
+          }
+        }
+      }
+    }
+  }
+  if (candidates.empty()) return false;
+
+  std::unordered_set<FineKey, FineKeyHash> visited;
+  std::vector<FineKey> to_prune;
+  std::queue<FineKey> q;
+  std::vector<FineKey> comp;
+
+  for (const auto& seed : candidates) {
+    if (!visited.insert(seed).second) continue;
+    comp.clear();
+    bool anchored = false;
+    q.push(seed);
+
+    while (!q.empty()) {
+      const FineKey cur = q.front();
+      q.pop();
+      comp.push_back(cur);
+      if (comp.size() > 2) {
+        anchored = true;
+        break;
+      }
+
+      auto ait = added_voxels_.find(cur);
+      if (ait == added_voxels_.end() || direct_hit_keys.count(cur)) {
+        anchored = true;
+        break;
+      }
+      const float h = static_cast<float>(ait->second.centroid.z()) -
+                      estimateGroundZ(static_cast<float>(ait->second.centroid.x()),
+                                      static_cast<float>(ait->second.centroid.y()));
+      if (h < min_orphan_h || h > max_orphan_h) {
+        anchored = true;
+        break;
+      }
+
+      for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dz = -1; dz <= 1; ++dz) {
+            if (dx == 0 && dy == 0 && dz == 0) continue;
+            const FineKey nb(cur.x() + dx, cur.y() + dy, cur.z() + dz);
+            V3 nb_pt;
+            bool nb_base = false;
+            if (!ivox.getSubVoxel(nb, nb_pt, &nb_base)) continue;
+            if (nb_base || !candidates.count(nb) || direct_hit_keys.count(nb)) {
+              anchored = true;
+              break;
+            }
+            if (visited.insert(nb).second) {
+              q.push(nb);
+            }
+          }
+          if (anchored) break;
+        }
+        if (anchored) break;
+      }
+    }
+    while (!q.empty()) q.pop();
+
+    if (!anchored && comp.size() <= 2) {
+      to_prune.insert(to_prune.end(), comp.begin(), comp.end());
+    }
+  }
+
+  bool changed = false;
+  for (const auto& fk : to_prune) {
+    ivox.eraseSubVoxel(fk);
+    if (added_voxels_.erase(fk) > 0) changed = true;
+    carve_miss_.erase(fk);
+  }
+  return changed;
 }
 
 bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType& ivox) {
@@ -686,6 +1114,18 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
   const double base_ratio = static_cast<double>(input.base_matched) / static_cast<double>(input.matched);
   if (base_ratio < cfg.min_base_ratio) return false;
 
+  // Corridor degeneracy & L0 point-to-plane residual gate (populated from Observe()).
+  if (input.observability_checked) {
+    if (!std::isfinite(input.match_rmse) || input.match_rmse > cfg.max_match_rmse) return false;
+    if (input.base_wall_matched < cfg.min_base_wall_matched) return false;
+    if (!std::isfinite(input.wall_min_eigenvalue) || input.wall_min_eigenvalue < cfg.min_wall_eig) {
+      return false;
+    }
+    if (!std::isfinite(input.wall_anisotropy) || input.wall_anisotropy < cfg.min_wall_anisotropy) {
+      return false;
+    }
+  }
+
   if (!input.velocity.allFinite() || input.velocity.norm() > cfg.max_speed) return false;
   if (!std::isfinite(input.angular_speed) || input.angular_speed > cfg.max_angular_vel) return false;
 
@@ -702,71 +1142,123 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
   last_kf_pose_ = input.pose;
   has_last_kf_ = true;
 
-  const double ttl = cfg.pending_ttl_sec;
+  const double add_ttl = (cfg.pending_add_ttl_sec > 0.0)
+                             ? cfg.pending_add_ttl_sec
+                             : std::max(cfg.pending_ttl_sec, cfg.confirm_min_age_sec * 3.0);
+  const double carve_ttl = (cfg.carve_miss_ttl_sec > 0.0) ? cfg.carve_miss_ttl_sec : cfg.pending_ttl_sec;
+  const double min_ttl = (add_ttl > 0.0 && carve_ttl > 0.0) ? std::min(add_ttl, carve_ttl)
+                                                            : std::max(add_ttl, carve_ttl);
   const bool time_due_cleanup =
-      ttl > 0.0 && input.stamp > 0.0 &&
+      min_ttl > 0.0 && input.stamp > 0.0 &&
       (last_cleanup_stamp_ < 0.0 || input.stamp < last_cleanup_stamp_ ||
-       (input.stamp - last_cleanup_stamp_) >= std::min(5.0, ttl));
+       (input.stamp - last_cleanup_stamp_) >= std::min(5.0, min_ttl));
   if (++kf_counter_ % 20 == 0 || time_due_cleanup) {
     cleanupStaleCandidates(input.stamp);
   }
 
-  const V3 sensor_origin = input.pose.R_ * input.lidar_lever_arm + input.pose.t_;
+  const V3 fallback_origin = input.pose.R_ * input.lidar_lever_arm + input.pose.t_;
   const float min_r = static_cast<float>(cfg.min_range);
   const float max_add_r = static_cast<float>(cfg.max_add_range);
   const float max_carve_r = static_cast<float>(cfg.max_carve_range);
   const float carve_margin = static_cast<float>(cfg.carve_margin);
+  const float carve_min_margin = static_cast<float>(std::min(cfg.carve_min_margin, cfg.carve_margin));
   const float min_r2 = min_r * min_r;
   const float max_add_r2 = max_add_r * max_add_r;
   const float max_protect_r2 = (max_carve_r + 1.5f) * (max_carve_r + 1.5f);
-  const float min_carve_hit_r = min_r + carve_margin + 0.20f;
+  const float min_carve_hit_r = min_r + carve_min_margin + 0.15f;
   const float min_carve_hit_r2 = min_carve_hit_r * min_carve_hit_r;
+  const float close_dens_r2 = static_cast<float>(cfg.close_density_range * cfg.close_density_range);
 
   struct HitBucket {
     V3 sum = V3::Zero();
+    V3 origin_sum = V3::Zero();
     int count = 0;
+    float min_r2_seen = std::numeric_limits<float>::max();
     VV3 fine_samples;
   };
-  std::unordered_map<FineKey, HitBucket, FineKeyHash> add_hits;
-  std::unordered_set<FineKey, FineKeyHash> direct_hit_keys;
-  std::unordered_set<FineKey, FineKeyHash> protected_carve_keys;
-  std::unordered_map<FineKey, V3, FineKeyHash> carve_ray_endpoints;
+  struct FineDirectBin {
+    V3 sum = V3::Zero();
+    int count = 0;
+  };
+  struct NormalAccum {
+    int count = 0;
+    Eigen::Vector3f sum = Eigen::Vector3f::Zero();
+    Eigen::Matrix3f sum_outer = Eigen::Matrix3f::Zero();
+  };
+  struct CarveRay {
+    V3 origin = V3::Zero();
+    V3 endpoint = V3::Zero();
+    float dist = 0.0f;
+  };
 
   const auto& pts = input.scan_undistort_imu->points;
+  const bool has_per_pt_origin =
+      input.scan_ray_origins_imu && input.scan_ray_origins_imu->size() == pts.size();
+  const bool has_per_pt_valid =
+      input.scan_undistort_valid && input.scan_undistort_valid->size() == pts.size();
+
+  std::unordered_map<FineKey, HitBucket, FineKeyHash> add_hits;
+  std::unordered_set<FineKey, FineKeyHash> direct_hit_keys;
+  std::unordered_map<FineKey, FineDirectBin, FineKeyHash> direct_fine_bins;
+  std::unordered_map<FineKey, NormalAccum, FineKeyHash> normal_cells;
+  std::unordered_map<RayBucketKey, CarveRay, RayBucketHash> carve_rays;
+  std::unordered_map<Eigen::Vector2i, float, Grid2DHash> sector_min_range;
+
   add_hits.reserve(pts.size() / 4 + 16);
   direct_hit_keys.reserve(pts.size() / 4 + 16);
-  protected_carve_keys.reserve(pts.size() / 2 + 16);
-  carve_ray_endpoints.reserve(pts.size() / 4 + 16);
+  direct_fine_bins.reserve(pts.size() / 2 + 16);
+  normal_cells.reserve(pts.size() / 4 + 16);
+  carve_rays.reserve(pts.size() / 2 + 16);
 
-  constexpr float kRayEndpointInvRes = 5.0f;  // 0.20 m endpoint deduplication
-  constexpr float kEdgeGuard = 0.08f;
+  constexpr float kAngularBucketScale = 140.0f;  // ~0.41 deg per ray bin
+  constexpr float kSectorAngleScale = 19.1f;     // ~3.0 deg per FOV occlusion sector
+  float scan_min_el = std::numeric_limits<float>::max();
+  float scan_max_el = std::numeric_limits<float>::lowest();
+  std::size_t valid_scan_pts = 0;
 
-  for (const auto& sp : pts) {
+  for (std::size_t idx = 0; idx < pts.size(); ++idx) {
+    if (has_per_pt_valid && (*input.scan_undistort_valid)[idx] == 0) continue;
+    const auto& sp = pts[idx];
     const V3 p_imu(sp.x, sp.y, sp.z);
     if (!p_imu.allFinite()) continue;
+
+    const V3 o_world = has_per_pt_origin
+                           ? (input.pose.R_ * (*input.scan_ray_origins_imu)[idx] + input.pose.t_)
+                           : fallback_origin;
+    if (!o_world.allFinite()) continue;
+
     const V3 p_world = input.pose.R_ * p_imu + input.pose.t_;
-    const V3 ray_vec = p_world - sensor_origin;
+    const V3 ray_vec = p_world - o_world;
     const float r2 = static_cast<float>(ray_vec.squaredNorm());
     if (r2 < 0.09f) continue;
+    ++valid_scan_pts;
+
+    const float r = std::sqrt(r2);
+    const Eigen::Vector3f dir_f = (ray_vec / static_cast<scalar>(r)).cast<float>();
+    const float el = std::asin(std::clamp(dir_f.z(), -1.0f, 1.0f));
+    const float az = std::atan2(dir_f.y(), dir_f.x());
+    scan_min_el = std::min(scan_min_el, el);
+    scan_max_el = std::max(scan_max_el, el);
+
+    const Eigen::Vector2i sec_key(static_cast<int>(std::floor(az * kSectorAngleScale)),
+                                  static_cast<int>(std::floor(el * kSectorAngleScale)));
+    auto [sit, s_ins] = sector_min_range.try_emplace(sec_key, r);
+    if (!s_ins && r < sit->second) sit->second = r;
 
     if (r2 <= max_protect_r2) {
       const FineKey fk = ivox.toFineKey(p_world);
       direct_hit_keys.insert(fk);
-      protected_carve_keys.insert(fk);
-      // Protect immediate sub-voxel face neighbors when a return lands near a boundary.
-      for (int axis = 0; axis < 3; ++axis) {
-        const float coord = static_cast<float>(p_world[axis]) * sub_inv_resolution_;
-        const float frac = coord - std::floor(coord);
-        if (frac * sub_resolution_ < kEdgeGuard) {
-          FineKey nfk = fk;
-          nfk[axis] -= 1;
-          protected_carve_keys.insert(nfk);
-        } else if ((1.0f - frac) * sub_resolution_ < kEdgeGuard) {
-          FineKey nfk = fk;
-          nfk[axis] += 1;
-          protected_carve_keys.insert(nfk);
-        }
-      }
+
+      const FineKey sk = toFineSampleKey(p_world);
+      auto& fbin = direct_fine_bins[sk];
+      fbin.sum += p_world;
+      fbin.count += 1;
+
+      const Eigen::Vector3f pf = p_world.cast<float>();
+      auto& nacc = normal_cells[fk];
+      nacc.count += 1;
+      nacc.sum += pf;
+      nacc.sum_outer.noalias() += pf * pf.transpose();
     }
 
     if (r2 >= min_r2 && r2 <= max_add_r2) {
@@ -774,44 +1266,203 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
         const FineKey fk = ivox.toFineKey(p_world);
         auto& bucket = add_hits[fk];
         bucket.sum += p_world;
+        bucket.origin_sum += o_world;
         bucket.count += 1;
+        bucket.min_r2_seen = std::min(bucket.min_r2_seen, r2);
         mergeFineSample(bucket.fine_samples, p_world);
       }
     }
 
     if (r2 >= min_carve_hit_r2) {
-      const FineKey ray_key = (p_world * kRayEndpointInvRes).array().floor().cast<int>();
-      carve_ray_endpoints.try_emplace(ray_key, p_world);
+      const RayBucketKey rk{
+          static_cast<int>(std::floor(az * kAngularBucketScale)),
+          static_cast<int>(std::floor(el * kAngularBucketScale)),
+          static_cast<int>(std::floor(r * 4.0f))};
+      carve_rays.try_emplace(rk, CarveRay{o_world, p_world, r});
     }
   }
 
   bool patch_changed = false;
+  std::vector<FineKey> carved_subvoxels_this_scan;
   const float obs_z_min = static_cast<float>(cfg.obs_z_min);
   const float obs_z_max = static_cast<float>(cfg.obs_z_max);
-  const auto is_stale = [&](double last_stamp) {
-    return ttl > 0.0 && input.stamp > 0.0 &&
-           (input.stamp < last_stamp || (input.stamp - last_stamp) > ttl);
+  const double eff_quarantine =
+      (cfg.quarantine_sec > 0.0) ? std::min(cfg.quarantine_sec, cfg.max_commit_defer_sec) : 0.0;
+
+  const auto is_add_stale = [&](double last_stamp) {
+    return add_ttl > 0.0 && input.stamp > 0.0 &&
+           (input.stamp < last_stamp || (input.stamp - last_stamp) > add_ttl);
+  };
+  const auto is_carve_stale = [&](double last_stamp) {
+    return carve_ttl > 0.0 && input.stamp > 0.0 &&
+           (input.stamp < last_stamp || (input.stamp - last_stamp) > carve_ttl);
   };
 
-  // Decay pending carve evidence on any direct return across the full carving/protection
-  // range (including returns beyond max_add_range).
-  if (!carve_miss_.empty()) {
+  // Point-level direct-hit shield: protects only stored samples within 9 cm of an actual return
+  // (requiring min_points_per_voxel locally on dense scans so a single Livox veil outlier cannot
+  // shield an entire 0.25 m voxel or neighbor voxel).
+  constexpr float kDirectShieldRadius = 0.09f;
+  constexpr float kDirectShieldRadius2 = kDirectShieldRadius * kDirectShieldRadius;
+  const int shield_min_pts = (valid_scan_pts >= 64) ? std::max(1, cfg.min_points_per_voxel) : 1;
+
+  const auto is_point_shielded = [&](const V3& q) -> bool {
+    const FineKey qsk = toFineSampleKey(q);
+    int near_pts = 0;
+    bool close_hit = false;
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dz = -1; dz <= 1; ++dz) {
+          auto bit = direct_fine_bins.find(FineKey(qsk.x() + dx, qsk.y() + dy, qsk.z() + dz));
+          if (bit == direct_fine_bins.end()) continue;
+          near_pts += bit->second.count;
+          const V3 mean = bit->second.sum / static_cast<scalar>(bit->second.count);
+          if ((q - mean).squaredNorm() <= kDirectShieldRadius2) {
+            close_hit = true;
+          }
+        }
+      }
+    }
+    return close_hit && near_pts >= shield_min_pts;
+  };
+
+  // Grazing-aware adaptive margin before background hit `p_hit`. Returns < 0 when a ray grazes a
+  // planar wall (< 11.5 deg) so shallow corridor rays never self-carve real walls, and shrinks
+  // down to `carve_min_margin` (~0.10 m) on normal-incidence planar surfaces (e.g. flat whiteboard).
+  const auto compute_effective_margin = [&](const V3& p_hit, const V3& dir) -> float {
+    if (carve_min_margin >= carve_margin) return carve_margin;
+    const FineKey hfk = ivox.toFineKey(p_hit);
+    int n_cnt = 0;
+    Eigen::Vector3f sum = Eigen::Vector3f::Zero();
+    Eigen::Matrix3f outer = Eigen::Matrix3f::Zero();
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dz = -1; dz <= 1; ++dz) {
+          auto nit = normal_cells.find(FineKey(hfk.x() + dx, hfk.y() + dy, hfk.z() + dz));
+          if (nit == normal_cells.end()) continue;
+          n_cnt += nit->second.count;
+          sum += nit->second.sum;
+          outer += nit->second.sum_outer;
+        }
+      }
+    }
+    if (n_cnt < 5) return carve_margin;
+    const Eigen::Vector3f mean = sum / static_cast<float>(n_cnt);
+    const Eigen::Matrix3f cov =
+        (outer - static_cast<float>(n_cnt) * mean * mean.transpose()) / static_cast<float>(n_cnt);
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> eig(cov);
+    if (eig.info() != Eigen::Success) return carve_margin;
+    const Eigen::Vector3f ev = eig.eigenvalues();
+    // Reject non-planar / two-surface corner neighborhoods where PCA normal compromises both planes.
+    if (ev[1] <= 1e-4f || ev[0] > 0.08f * ev[1]) return carve_margin;
+    const Eigen::Vector3f normal = eig.eigenvectors().col(0);
+    const float cos_inc = std::abs(normal.dot(dir.cast<float>()));
+    if (cos_inc < 0.20f) return -1.0f;  // Grazing ray: veto carving along this ray.
+    const float adaptive = carve_min_margin + 0.02f * (1.0f / cos_inc - 1.0f);
+    return std::clamp(adaptive, carve_min_margin, carve_margin);
+  };
+
+  // Decay pending carve evidence and cancel quarantined carves ONLY when the actual stored sample
+  // receives a point-level direct hit (so a flat board at one side of a 0.25 m voxel does not
+  // rescue an old slanted board on the other side of that voxel).
+  if (!carve_miss_.empty() || !carve_fine_miss_.empty() || !quarantined_carves_.empty()) {
     for (const auto& fk : direct_hit_keys) {
-      if (auto cit = carve_miss_.find(fk); cit != carve_miss_.end()) {
-        if (is_stale(cit->second.last_stamp)) {
-          carve_miss_.erase(cit);
+      V3 vox_pt;
+      bool is_base = false;
+      if (ivox.getSubVoxel(fk, vox_pt, &is_base) && is_point_shielded(vox_pt)) {
+        if (auto cit = carve_miss_.find(fk); cit != carve_miss_.end()) {
+          if (is_carve_stale(cit->second.last_stamp)) {
+            carve_miss_.erase(cit);
+          } else {
+            cit->second.count = std::max(0, cit->second.count - 2);
+            if (cit->second.count == 0) carve_miss_.erase(cit);
+          }
+        }
+        if (auto qit = quarantined_carves_.find(fk);
+            qit != quarantined_carves_.end() && qit->second.whole_subvoxel) {
+          quarantined_carves_.erase(qit);
+        }
+        orphan_fov_miss_.erase(fk);
+      }
+    }
+    for (const auto& [sk, fbin] : direct_fine_bins) {
+      if (fbin.count < shield_min_pts) continue;
+      if (auto fit = carve_fine_miss_.find(sk); fit != carve_fine_miss_.end()) {
+        if (is_carve_stale(fit->second.last_stamp)) {
+          carve_fine_miss_.erase(fit);
         } else {
-          cit->second.count = std::max(0, cit->second.count - 2);
-          if (cit->second.count == 0) carve_miss_.erase(cit);
+          fit->second.count = std::max(0, fit->second.count - 2);
+          if (fit->second.count == 0) carve_fine_miss_.erase(fit);
         }
       }
     }
   }
 
+  // Promote matured quarantine items that survived healthy tracking without LOST/reset.
+  if (!quarantined_adds_.empty()) {
+    for (auto it = quarantined_adds_.begin(); it != quarantined_adds_.end();) {
+      if (it->second.epoch != tracking_epoch_) {
+        it = quarantined_adds_.erase(it);
+        continue;
+      }
+      it->second.post_kf_count += 1;
+      if ((input.stamp - it->second.confirmed_stamp) >= eff_quarantine &&
+          it->second.post_kf_count >= 1) {
+        if (applyConfirmedAddition(it->first, it->second.centroid,
+                                   std::move(it->second.fine_points), ivox)) {
+          patch_changed = true;
+        }
+        it = quarantined_adds_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (!quarantined_carves_.empty()) {
+    for (auto it = quarantined_carves_.begin(); it != quarantined_carves_.end();) {
+      if (it->second.epoch != tracking_epoch_) {
+        it = quarantined_carves_.erase(it);
+        continue;
+      }
+      it->second.post_kf_count += 1;
+      if ((input.stamp - it->second.confirmed_stamp) >= eff_quarantine &&
+          it->second.post_kf_count >= 1) {
+        if (applyConfirmedCarve(it->second, ivox, carved_subvoxels_this_scan)) {
+          patch_changed = true;
+        }
+        it = quarantined_carves_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   // Step A: Direct obstacle hits within addition range -> accumulate static additions.
+  const auto has_midair_neighbor_support = [&](const FineKey& fk) -> bool {
+    for (int dx = -2; dx <= 2; ++dx) {
+      for (int dy = -2; dy <= 2; ++dy) {
+        for (int dz = -2; dz <= 2; ++dz) {
+          if (dx == 0 && dy == 0 && dz == 0) continue;
+          const FineKey nb(fk.x() + dx, fk.y() + dy, fk.z() + dz);
+          V3 tmp;
+          if (ivox.getSubVoxel(nb, tmp, nullptr)) return true;
+          if (add_hits.count(nb) || quarantined_adds_.count(nb)) return true;
+          if (auto pit = pending_add_.find(nb); pit != pending_add_.end() && pit->second.hits >= 2) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
   for (const auto& [fk, bucket] : add_hits) {
+    if (valid_scan_pts >= 64 && bucket.min_r2_seen <= close_dens_r2 &&
+        bucket.count < cfg.min_points_per_voxel) {
+      continue;
+    }
 
     const V3 pt = bucket.sum / static_cast<scalar>(bucket.count);
+    const V3 o_mean = bucket.origin_sum / static_cast<scalar>(bucket.count);
     if (input.in_vehicle_zone && input.in_vehicle_zone(pt)) continue;
 
     const float h = static_cast<float>(pt.z()) - estimateGroundZ(static_cast<float>(pt.x()),
@@ -821,160 +1472,493 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
     V3 existing_pt;
     bool existing_base = false;
     if (ivox.getSubVoxel(fk, existing_pt, &existing_base)) {
-      if (auto ait = added_voxels_.find(fk); ait != added_voxels_.end()) {
-        for (const auto& fs_pt : bucket.fine_samples) {
-          mergeFineSample(ait->second.fine_points, fs_pt);
-        }
+      // Never blindly stuff 1-frame hits into AddedVoxel::fine_points. Only accumulate a candidate
+      // if a distinct new surface (> 10 cm from the stored centroid) appears inside this sub-voxel.
+      if ((pt - existing_pt).squaredNorm() <= scalar(0.10 * 0.10)) {
+        continue;
       }
-      continue;
+      if (existing_base && l0_protected_keys_.count(fk)) {
+        continue;
+      }
     }
 
     auto [pit, inserted] = pending_add_.try_emplace(fk);
     PendingAdd& cand = pit->second;
-    if (!inserted && is_stale(cand.last_stamp)) {
+    if (!inserted && is_add_stale(cand.last_stamp)) {
       cand = PendingAdd{};
       inserted = true;
     }
     if (inserted) {
       cand.mean_pt = pt;
+      cand.m2_pt = V3::Zero();
+      cand.first_origin = o_mean;
+      cand.max_baseline = 0.0f;
       cand.fine_points = bucket.fine_samples;
       cand.hits = 1;
+      cand.early_hits = 1;
+      cand.recent_hits = 0;
       cand.misses = 0;
+      cand.consecutive_misses = 0;
       cand.first_stamp = input.stamp;
       cand.last_stamp = input.stamp;
     } else {
-      const scalar alpha = scalar(1.0) / static_cast<scalar>(cand.hits + 1);
-      cand.mean_pt = cand.mean_pt * (scalar(1.0) - alpha) + pt * alpha;
+      const V3 delta_before = pt - cand.mean_pt;
+      cand.hits += 1;
+      cand.mean_pt += delta_before / static_cast<scalar>(cand.hits);
+      const V3 delta_after = pt - cand.mean_pt;
+      cand.m2_pt += delta_before.cwiseProduct(delta_after);
+      cand.max_baseline =
+          std::max(cand.max_baseline, static_cast<float>((o_mean - cand.first_origin).norm()));
       for (const auto& fs_pt : bucket.fine_samples) {
         mergeFineSample(cand.fine_points, fs_pt);
       }
-      cand.hits += 1;
+      cand.consecutive_misses = 0;
       cand.last_stamp = input.stamp;
+
+      const double span = input.stamp - cand.first_stamp;
+      if (cfg.confirm_min_age_sec >= 20.0) {
+        if (span <= 0.35 * cfg.confirm_min_age_sec) {
+          cand.early_hits += 1;
+        } else if (span >= 0.65 * cfg.confirm_min_age_sec) {
+          cand.recent_hits += 1;
+        }
+      }
     }
 
     const double age = input.stamp - cand.first_stamp;
+    const float rms_scatter =
+        (cand.hits >= 3) ? std::sqrt(static_cast<float>(cand.m2_pt.sum()) / cand.hits) : 0.0f;
+    const int need_ep_hits = std::min(2, std::max(1, cfg.confirm_hits / 2));
+    const bool episodes_ok =
+        (cfg.confirm_min_age_sec < 20.0) ||
+        (cand.early_hits >= need_ep_hits && cand.recent_hits >= need_ep_hits);
+
     if (cand.hits >= cfg.confirm_hits && age >= cfg.confirm_min_age_sec &&
-        cand.misses * 2 <= cand.hits) {
+        cand.consecutive_misses == 0 && cand.misses * 2 <= cand.hits &&
+        rms_scatter <= 0.16f && episodes_ok) {
       if (input.in_vehicle_zone && input.in_vehicle_zone(cand.mean_pt)) {
         pending_add_.erase(pit);
         continue;
       }
-      if (ivox.upsertSubVoxel(fk, cand.mean_pt, /*is_base=*/false)) {
-        AddedVoxel av;
-        av.revision = ++next_voxel_revision_;
-        av.centroid = cand.mean_pt;
-        av.fine_points = std::move(cand.fine_points);
-        if (av.fine_points.empty()) av.fine_points.push_back(av.centroid);
-        added_voxels_[fk] = std::move(av);
+      if (cfg.require_neighbor_support && h >= 0.35f && !has_midair_neighbor_support(fk)) {
+        continue;
+      }
+      // If an L0 sub-voxel still occupies `fk`, wait until its front surface is carved unless L1
+      // already owns `fk`.
+      V3 cur_pt;
+      bool cur_base = false;
+      if (ivox.getSubVoxel(fk, cur_pt, &cur_base) && cur_base) {
+        continue;
+      }
+
+      if (eff_quarantine > 0.0) {
+        quarantined_adds_[fk] = QuarantinedAdd{
+            tracking_epoch_, input.stamp, cand.mean_pt, std::move(cand.fine_points), 0};
+      } else if (applyConfirmedAddition(fk, cand.mean_pt, std::move(cand.fine_points), ivox)) {
         patch_changed = true;
       }
       pending_add_.erase(pit);
     }
   }
 
-  // Step B: Real-return ray traversal -> free-space carving of removed static objects.
-  const float ray_radius2 = static_cast<float>(cfg.carve_ray_radius * cfg.carve_ray_radius);
-  const float step_len = std::max(0.12f, 0.75f * sub_resolution_);
+  // Bound pending_add_ memory across long 15-min revisit windows.
+  constexpr std::size_t kMaxPendingAddVoxels = 50000;
+  if (pending_add_.size() > kMaxPendingAddVoxels) {
+    for (auto it = pending_add_.begin();
+         it != pending_add_.end() && pending_add_.size() > kMaxPendingAddVoxels;) {
+      if (it->second.hits <= 1) {
+        it = pending_add_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  // Step B: Exact 3D Amanatides-Woo DDA ray traversal + boundary-proximity neighbor check ->
+  // free-space carving of removed static objects & intra-voxel slanted surfaces.
+  const float ray_radius = static_cast<float>(cfg.carve_ray_radius);
+  const float ray_radius2 = ray_radius * ray_radius;
+  const float min_baseline = static_cast<float>(cfg.carve_min_baseline);
+
+  std::unordered_set<FineKey, FineKeyHash> pending_coarse_keys;
+  pending_coarse_keys.reserve(pending_add_.size() + quarantined_adds_.size() + 8);
+  for (const auto& [fk, cand] : pending_add_) {
+    pending_coarse_keys.emplace(fk.x() >> 1, fk.y() >> 1, fk.z() >> 1);
+  }
+  for (const auto& [fk, qa] : quarantined_adds_) {
+    pending_coarse_keys.emplace(fk.x() >> 1, fk.y() >> 1, fk.z() >> 1);
+  }
+
   std::unordered_set<FineKey, FineKeyHash> penalized_pending_kf;
+  std::unordered_set<FineKey, FineKeyHash> penalized_quarantine_kf;
   std::unordered_set<FineKey, FineKeyHash> carved_vox_kf;
+  std::unordered_set<FineKey, FineKeyHash> carved_fine_kf;
   penalized_pending_kf.reserve(256);
   carved_vox_kf.reserve(512);
+  carved_fine_kf.reserve(256);
 
-  for (const auto& [ray_key, p_hit] : carve_ray_endpoints) {
-    const V3 delta = p_hit - sensor_origin;
-    const float d_hit = static_cast<float>(delta.norm());
-    if (d_hit < min_carve_hit_r) continue;
+  std::vector<FineKey> ray_visited;
+  ray_visited.reserve(64);
 
-    const V3 dir = delta / static_cast<scalar>(d_hit);
-    const float t_end = std::min(d_hit - carve_margin, max_carve_r);
-    if (t_end <= min_r) continue;
+  auto update_carve_miss = [&](std::unordered_map<FineKey, CarveMiss, FineKeyHash>& table,
+                               const FineKey& key, const V3& ray_origin) -> CarveMiss& {
+    auto [mit, inserted] = table.try_emplace(key);
+    CarveMiss& cm = mit->second;
+    if (!inserted && is_carve_stale(cm.last_stamp)) {
+      cm = CarveMiss{};
+      inserted = true;
+    }
+    if (inserted) {
+      cm.first_origin = ray_origin;
+      cm.max_baseline = 0.0f;
+      cm.count = 1;
+      cm.last_stamp = input.stamp;
+    } else {
+      const float baseline = static_cast<float>((ray_origin - cm.first_origin).norm());
+      cm.max_baseline = std::max(cm.max_baseline, baseline);
+      cm.count += 1;
+      cm.last_stamp = input.stamp;
+    }
+    return cm;
+  };
 
-    FineKey prev_fk(std::numeric_limits<int>::max(), 0, 0);
-    for (float t = min_r; t <= t_end; t += step_len) {
-      const V3 sample = sensor_origin + dir * static_cast<scalar>(t);
-      const FineKey fk = ivox.toFineKey(sample);
-      if (fk == prev_fk) continue;
-      prev_fk = fk;
-
-      if (protected_carve_keys.count(fk)) continue;
-
-      // Penalize unconfirmed transient candidates traversed closely by a behind-hit ray
-      // (at most once per keyframe, deduplicated only after validating ray proximity).
-      if (!penalized_pending_kf.count(fk)) {
-        if (auto pit = pending_add_.find(fk); pit != pending_add_.end()) {
-          if (is_stale(pit->second.last_stamp)) {
-            pending_add_.erase(pit);
-          } else {
-            const V3 rel_p = pit->second.mean_pt - sensor_origin;
-            const float proj_p = static_cast<float>(rel_p.dot(dir));
-            if (proj_p > min_r && proj_p < d_hit - carve_margin) {
-              const float perp2_p =
-                  static_cast<float>((rel_p - dir * static_cast<scalar>(proj_p)).squaredNorm());
-              if (perp2_p <= ray_radius2) {
-                penalized_pending_kf.insert(fk);
-                pit->second.misses += 1;
-                if (pit->second.misses >= 3 && pit->second.misses > pit->second.hits) {
-                  pending_add_.erase(pit);
-                }
+  auto test_candidate_voxel = [&](const FineKey& fk, const V3& ray_origin, const V3& dir,
+                                  float max_proj) {
+    // 1. Penalize unconfirmed PendingAdd candidates pierced closely by a behind-hit ray.
+    //    Recency invalidation: >= 2 multi-view consecutive misses (or >= 3 misses) immediately
+    //    terminates the candidate regardless of prior hits accumulated before departure.
+    if (!penalized_pending_kf.count(fk)) {
+      if (auto pit = pending_add_.find(fk); pit != pending_add_.end()) {
+        if (is_add_stale(pit->second.last_stamp)) {
+          pending_add_.erase(pit);
+        } else if (!is_point_shielded(pit->second.mean_pt)) {
+          const V3 rel_p = pit->second.mean_pt - ray_origin;
+          const float proj_p = static_cast<float>(rel_p.dot(dir));
+          if (proj_p > min_r && proj_p < max_proj) {
+            const float perp2_p =
+                static_cast<float>((rel_p - dir * static_cast<scalar>(proj_p)).squaredNorm());
+            if (perp2_p <= ray_radius2) {
+              penalized_pending_kf.insert(fk);
+              pit->second.misses += 1;
+              if (pit->second.consecutive_misses == 0) {
+                pit->second.miss_first_origin = ray_origin;
+                pit->second.miss_max_baseline = 0.0f;
+              } else {
+                pit->second.miss_max_baseline = std::max(
+                    pit->second.miss_max_baseline,
+                    static_cast<float>((ray_origin - pit->second.miss_first_origin).norm()));
+              }
+              pit->second.consecutive_misses += 1;
+              const float req_miss_base = std::min(0.15f, min_baseline);
+              if ((pit->second.consecutive_misses >= 2 &&
+                   pit->second.miss_max_baseline >= req_miss_base) ||
+                  pit->second.consecutive_misses >= 3) {
+                pending_add_.erase(pit);
               }
             }
           }
         }
       }
+    }
 
-      if (carved_vox_kf.count(fk)) continue;
+    // 2. Cancel quarantined additions if pierced during quarantine.
+    if (!penalized_quarantine_kf.count(fk)) {
+      if (auto qait = quarantined_adds_.find(fk); qait != quarantined_adds_.end()) {
+        if (!is_point_shielded(qait->second.centroid)) {
+          const V3 rel_q = qait->second.centroid - ray_origin;
+          const float proj_q = static_cast<float>(rel_q.dot(dir));
+          if (proj_q > min_r && proj_q < max_proj) {
+            const float perp2_q =
+                static_cast<float>((rel_q - dir * static_cast<scalar>(proj_q)).squaredNorm());
+            if (perp2_q <= ray_radius2) {
+              penalized_quarantine_kf.insert(fk);
+              quarantined_adds_.erase(qait);
+            }
+          }
+        }
+      }
+    }
 
+    // 3. Test occupied L0 / L1 map sub-voxel (supporting both whole-voxel and 0.10 m fine-sample
+    //    intra-voxel carving when two surfaces share a 0.25 m sub-voxel).
+    V3 vox_pt;
+    bool is_base = false;
+    if (!ivox.getSubVoxel(fk, vox_pt, &is_base)) return;
+    if (input.in_vehicle_zone && input.in_vehicle_zone(vox_pt)) return;
+
+    if (is_base && (l0_protected_keys_.count(fk) || l0_noise_filtered_keys_.count(fk))) return;
+    const float h_vox = static_cast<float>(vox_pt.z()) -
+                        estimateGroundZ(static_cast<float>(vox_pt.x()), static_cast<float>(vox_pt.y()));
+    if (is_base && (h_vox < obs_z_min || h_vox > obs_z_max)) return;
+
+    const int need_misses = is_base ? cfg.carve_confirm_misses : cfg.carve_added_misses;
+
+    // Collect active 0.10 m samples inside `fk` to detect multi-surface sharing.
+    const VV3* l1_samples = nullptr;
+    if (!is_base) {
+      if (auto ait = added_voxels_.find(fk); ait != added_voxels_.end() && ait->second.fine_points.size() > 1) {
+        l1_samples = &ait->second.fine_points;
+      }
+    }
+    const std::vector<L0FineSample>* l0_samples = nullptr;
+    int active_l0_samples = 0;
+    if (is_base) {
+      if (auto lit = l0_fine_samples_.find(fk); lit != l0_fine_samples_.end() && lit->second.size() > 1) {
+        for (const auto& s : lit->second) {
+          if (!removed_l0_fine_keys_.count(s.sample_key)) ++active_l0_samples;
+        }
+        if (active_l0_samples > 1) l0_samples = &lit->second;
+      }
+    }
+
+    if (l1_samples || l0_samples) {
+      auto check_fine_sample = [&](const V3& s_pt, const FineKey& sk) {
+        if (carved_fine_kf.count(sk)) return;
+        if (input.in_vehicle_zone && input.in_vehicle_zone(s_pt)) return;
+        if (is_point_shielded(s_pt)) return;
+        const V3 rel = s_pt - ray_origin;
+        const float proj = static_cast<float>(rel.dot(dir));
+        if (proj <= min_r || proj >= max_proj) return;
+        const float perp2 = static_cast<float>((rel - dir * static_cast<scalar>(proj)).squaredNorm());
+        if (perp2 > ray_radius2) return;
+
+        carved_fine_kf.insert(sk);
+        CarveMiss& cm = update_carve_miss(carve_fine_miss_, sk, ray_origin);
+        if (cm.count >= need_misses && cm.max_baseline >= min_baseline) {
+          QuarantinedCarve qc{tracking_epoch_, input.stamp, fk, sk, /*whole=*/false, is_base, 0};
+          carve_fine_miss_.erase(sk);
+          if (eff_quarantine > 0.0) {
+            quarantined_carves_.try_emplace(sk, qc);
+          } else if (applyConfirmedCarve(qc, ivox, carved_subvoxels_this_scan)) {
+            patch_changed = true;
+          }
+        }
+      };
+
+      if (l1_samples) {
+        const VV3 copy_samples = *l1_samples;
+        for (const auto& sp : copy_samples) {
+          check_fine_sample(sp, toFineSampleKey(sp));
+        }
+      } else if (l0_samples) {
+        for (const auto& ls : *l0_samples) {
+          if (removed_l0_fine_keys_.count(ls.sample_key)) continue;
+          check_fine_sample(ls.centroid, ls.sample_key);
+        }
+      }
+      return;
+    }
+
+    // Single-sample sub-voxel fast path.
+    if (carved_vox_kf.count(fk)) return;
+    if (is_point_shielded(vox_pt)) return;
+
+    const V3 rel = vox_pt - ray_origin;
+    const float proj = static_cast<float>(rel.dot(dir));
+    if (proj <= min_r || proj >= max_proj) return;
+    const float perp2 = static_cast<float>((rel - dir * static_cast<scalar>(proj)).squaredNorm());
+    if (perp2 > ray_radius2) return;
+
+    // Deduplicate only after projection and perpendicular-distance validation succeed.
+    carved_vox_kf.insert(fk);
+    CarveMiss& cm = update_carve_miss(carve_miss_, fk, ray_origin);
+    if (cm.count >= need_misses && cm.max_baseline >= min_baseline) {
+      QuarantinedCarve qc{tracking_epoch_, input.stamp, fk, FineKey::Zero(), /*whole=*/true, is_base, 0};
+      carve_miss_.erase(fk);
+      if (eff_quarantine > 0.0) {
+        quarantined_carves_[fk] = qc;
+      } else if (applyConfirmedCarve(qc, ivox, carved_subvoxels_this_scan)) {
+        patch_changed = true;
+      }
+    }
+  };
+
+  const float prox_band = std::min(sub_resolution_ * 0.49f, ray_radius + 0.015f);
+
+  for (const auto& [rk, ray] : carve_rays) {
+    if (ray.dist < min_carve_hit_r) continue;
+    const V3 dir = (ray.endpoint - ray.origin) / static_cast<scalar>(ray.dist);
+    const float m_eff = compute_effective_margin(ray.endpoint, dir);
+    if (m_eff < 0.0f) continue;
+
+    const float max_proj = std::min(ray.dist - m_eff, max_carve_r);
+    if (max_proj <= min_r) continue;
+
+    // 3D Amanatides-Woo DDA initialization at t_cur = min_r.
+    float t_cur = min_r;
+    const V3 p_start = ray.origin + dir * static_cast<scalar>(t_cur);
+    FineKey cur_v = ivox.toFineKey(p_start);
+
+    int step_dir[3] = {0, 0, 0};
+    float t_max[3] = {std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::infinity()};
+    float t_delta[3] = {std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::infinity()};
+
+    for (int a = 0; a < 3; ++a) {
+      const float da = static_cast<float>(dir[a]);
+      if (std::abs(da) < 1e-6f) continue;
+      if (da > 0.0f) {
+        step_dir[a] = 1;
+        const float next_bound = static_cast<float>(cur_v[a] + 1) * sub_resolution_;
+        t_max[a] = t_cur + (next_bound - static_cast<float>(p_start[a])) / da;
+        t_delta[a] = sub_resolution_ / da;
+      } else {
+        step_dir[a] = -1;
+        const float next_bound = static_cast<float>(cur_v[a]) * sub_resolution_;
+        t_max[a] = t_cur + (next_bound - static_cast<float>(p_start[a])) / da;
+        t_delta[a] = -sub_resolution_ / da;
+      }
+    }
+
+    ray_visited.clear();
+    for (int iter = 0; iter < 256 && t_cur <= max_proj; ++iter) {
+      const float t_next = std::min({t_max[0], t_max[1], t_max[2], max_proj});
+      const float t_mid = 0.5f * (t_cur + t_next);
+      const V3 p_mid = ray.origin + dir * static_cast<scalar>(t_mid);
+
+      int alt[3] = {0, 0, 0};
+      for (int a = 0; a < 3; ++a) {
+        const float local = static_cast<float>(p_mid[a]) - static_cast<float>(cur_v[a]) * sub_resolution_;
+        if (local < prox_band) alt[a] = -1;
+        else if ((sub_resolution_ - local) < prox_band) alt[a] = 1;
+      }
+
+      for (int ix = 0; ix <= (alt[0] != 0 ? 1 : 0); ++ix) {
+        for (int iy = 0; iy <= (alt[1] != 0 ? 1 : 0); ++iy) {
+          for (int iz = 0; iz <= (alt[2] != 0 ? 1 : 0); ++iz) {
+            const FineKey cand_fk(cur_v[0] + (ix ? alt[0] : 0),
+                                  cur_v[1] + (iy ? alt[1] : 0),
+                                  cur_v[2] + (iz ? alt[2] : 0));
+            const FineKey ck(cand_fk[0] >> 1, cand_fk[1] >> 1, cand_fk[2] >> 1);
+            if (!ivox.hasCoarseVoxel(ck) && !pending_coarse_keys.count(ck)) continue;
+            if (std::find(ray_visited.begin(), ray_visited.end(), cand_fk) != ray_visited.end()) {
+              continue;
+            }
+            ray_visited.push_back(cand_fk);
+            test_candidate_voxel(cand_fk, ray.origin, dir, max_proj);
+          }
+        }
+      }
+
+      if (t_next >= max_proj) break;
+      const float advance_eps = 1e-6f;
+      for (int a = 0; a < 3; ++a) {
+        if (step_dir[a] != 0 && t_max[a] <= t_next + advance_eps) {
+          cur_v[a] += step_dir[a];
+          t_max[a] += t_delta[a];
+        }
+      }
+      t_cur = t_next;
+    }
+  }
+
+  // Step C: Prune 1-2 voxel mid-air L1 fragments severed when their supporting body was carved
+  // (solves head/shoulder dots lingering when upward rays hit no ceiling behind them).
+  if (!carved_subvoxels_this_scan.empty()) {
+    if (prunePostCarveOrphans(carved_subvoxels_this_scan, direct_hit_keys, ivox)) {
+      patch_changed = true;
+    }
+  }
+
+  // Step D: FOV-verified cleanup of newly-severed mid-air 1-2 voxel L0/L1 islands when no ceiling
+  // return exists behind them, provided the sensor has clear unoccluded sightlines across views.
+  if (cfg.clean_l0_floating_noise && scan_min_el + 0.06f < scan_max_el && valid_scan_pts >= 64) {
+    const float min_fov_r = min_r + 0.30f;
+    const float max_fov_r = std::max(min_fov_r + 0.5f, max_add_r - 0.5f);
+    const float min_orphan_h = std::max(0.35f, obs_z_min + 0.20f);
+    const float max_orphan_h = obs_z_max - 0.15f;
+
+    auto check_isolated_midair = [&](const FineKey& fk, const V3& pt, bool is_base) -> bool {
+      if (direct_hit_keys.count(fk)) return false;
+      if (is_base && (l0_protected_keys_.count(fk) || l0_noise_filtered_keys_.count(fk))) return false;
+      const float h = static_cast<float>(pt.z()) -
+                      estimateGroundZ(static_cast<float>(pt.x()), static_cast<float>(pt.y()));
+      if (h < min_orphan_h || h > max_orphan_h) return false;
+
+      int neighbors = 0;
+      FineKey single_nb = fk;
+      for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dz = -1; dz <= 1; ++dz) {
+            if (dx == 0 && dy == 0 && dz == 0) continue;
+            const FineKey nb(fk.x() + dx, fk.y() + dy, fk.z() + dz);
+            V3 nb_pt;
+            if (ivox.getSubVoxel(nb, nb_pt, nullptr)) {
+              if (direct_hit_keys.count(nb) || l0_protected_keys_.count(nb)) return false;
+              ++neighbors;
+              single_nb = nb;
+              if (neighbors > 1) return false;
+            }
+          }
+        }
+      }
+      if (neighbors == 1) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          for (int dy = -1; dy <= 1; ++dy) {
+            for (int dz = -1; dz <= 1; ++dz) {
+              if (dx == 0 && dy == 0 && dz == 0) continue;
+              const FineKey nb2(single_nb.x() + dx, single_nb.y() + dy, single_nb.z() + dz);
+              if (nb2 == fk) continue;
+              V3 tmp;
+              if (ivox.getSubVoxel(nb2, tmp, nullptr)) return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+
+    std::vector<std::pair<FineKey, bool>> to_erase_fov;
+    auto inspect_key = [&](const FineKey& fk) {
       V3 vox_pt;
       bool is_base = false;
-      if (!ivox.getSubVoxel(fk, vox_pt, &is_base)) continue;
+      if (!ivox.getSubVoxel(fk, vox_pt, &is_base)) return;
+      if (input.in_vehicle_zone && input.in_vehicle_zone(vox_pt)) return;
+      if (!check_isolated_midair(fk, vox_pt, is_base)) return;
 
-      if (input.in_vehicle_zone && input.in_vehicle_zone(vox_pt)) continue;
-
-      // L0 Anchor Protection: ground and upper walls in L0 are permanently locked. A mixed
-      // sub-voxel keeps its lock even when the stored representative sits in the obstacle band.
-      const float h = static_cast<float>(vox_pt.z()) -
-                      estimateGroundZ(static_cast<float>(vox_pt.x()), static_cast<float>(vox_pt.y()));
-      if (is_base && (l0_protected_keys_.count(fk) || h < obs_z_min || h > obs_z_max)) continue;
-
-      // Require the ray to pass tightly near the actual stored sub-voxel centroid.
-      const V3 rel = vox_pt - sensor_origin;
-      const float proj = static_cast<float>(rel.dot(dir));
-      if (proj <= min_r || proj >= d_hit - carve_margin) continue;
-      const float perp2 = static_cast<float>((rel - dir * static_cast<scalar>(proj)).squaredNorm());
-      if (perp2 > ray_radius2) continue;
-
-      // Deduplicate only after projection and perpendicular-distance validation succeed.
-      carved_vox_kf.insert(fk);
-
-      auto [mit, inserted] = carve_miss_.try_emplace(fk);
-      CarveMiss& cm = mit->second;
-      if (!inserted && is_stale(cm.last_stamp)) {
-        cm = CarveMiss{};
-        inserted = true;
-      }
-      if (inserted) {
-        cm.first_origin = sensor_origin;
-        cm.max_baseline = 0.0f;
-        cm.count = 1;
-        cm.last_stamp = input.stamp;
-      } else {
-        const float baseline = static_cast<float>((sensor_origin - cm.first_origin).norm());
-        cm.max_baseline = std::max(cm.max_baseline, baseline);
-        cm.count += 1;
-        cm.last_stamp = input.stamp;
+      const V3 rel = vox_pt - fallback_origin;
+      const float dist = static_cast<float>(rel.norm());
+      if (dist < min_fov_r || dist > max_fov_r) return;
+      const Eigen::Vector3f dir_f = (rel / static_cast<scalar>(dist)).cast<float>();
+      const float el = std::asin(std::clamp(dir_f.z(), -1.0f, 1.0f));
+      if (el <= scan_min_el + 0.04f || el >= scan_max_el - 0.04f) return;
+      const float az = std::atan2(dir_f.y(), dir_f.x());
+      const Eigen::Vector2i sec_key(static_cast<int>(std::floor(az * kSectorAngleScale)),
+                                    static_cast<int>(std::floor(el * kSectorAngleScale)));
+      // Reject if occluded by any foreground obstacle in this 3x3 deg angular neighborhood.
+      for (int da = -1; da <= 1; ++da) {
+        for (int de = -1; de <= 1; ++de) {
+          auto sit = sector_min_range.find(Eigen::Vector2i(sec_key.x() + da, sec_key.y() + de));
+          if (sit != sector_min_range.end() && sit->second < dist + 0.25f) {
+            return;
+          }
+        }
       }
 
-      const int need_misses = is_base ? cfg.carve_confirm_misses : cfg.carve_added_misses;
-      if (cm.count >= need_misses && cm.max_baseline >= static_cast<float>(cfg.carve_min_baseline)) {
-        ivox.eraseSubVoxel(fk);
-        if (added_voxels_.erase(fk) > 0) {
-          patch_changed = true;
-        }
-        if (is_base || l0_centroids_.count(fk)) {
-          removed_subvoxels_.insert(fk);
-          patch_changed = true;
-        }
-        carve_miss_.erase(mit);
+      CarveMiss& om = update_carve_miss(orphan_fov_miss_, fk, fallback_origin);
+      const int req = std::max(4, is_base ? cfg.carve_confirm_misses : cfg.carve_added_misses);
+      if (om.count >= req && om.max_baseline >= min_baseline) {
+        to_erase_fov.emplace_back(fk, is_base);
+      }
+    };
+
+    for (const auto& [fk, vox] : added_voxels_) inspect_key(fk);
+    for (const auto& [fk, pt] : l0_centroids_) {
+      if (!removed_subvoxels_.count(fk) && !l0_protected_keys_.count(fk) &&
+          !l0_noise_filtered_keys_.count(fk)) {
+        inspect_key(fk);
+      }
+    }
+    for (const auto& [fk, is_base] : to_erase_fov) {
+      orphan_fov_miss_.erase(fk);
+      QuarantinedCarve qc{tracking_epoch_, input.stamp, fk, FineKey::Zero(), true, is_base, 0};
+      if (eff_quarantine > 0.0) {
+        quarantined_carves_[fk] = qc;
+      } else if (applyConfirmedCarve(qc, ivox, carved_subvoxels_this_scan)) {
+        patch_changed = true;
       }
     }
   }
@@ -1004,6 +1988,13 @@ void DynamicMapUpdater::computeDirtySets(
   for (const auto& fk : removed_subvoxels_) {
     if (!committed_removed_keys_.count(fk)) {
       newly_cleared.insert(fk);
+    }
+  }
+  for (const auto& [fk, rev] : partial_carved_l0_voxels_) {
+    auto cit = committed_partial_l0_voxels_.find(fk);
+    if (cit == committed_partial_l0_voxels_.end() || cit->second != rev) {
+      newly_cleared.insert(fk);
+      newly_occupied.insert(fk);
     }
   }
   for (const auto& [fk, vox] : committed_added_voxels_) {
@@ -1070,14 +2061,20 @@ void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
     dirty_since_time_ = -1.0;
     return;
   }
-  if (dirty_since_time_ < 0.0) dirty_since_time_ = now_sec;
+  if (dirty_since_time_ < 0.0 || now_sec < dirty_since_time_) dirty_since_time_ = now_sec;
+  if (now_sec < last_commit_time_) {
+    last_commit_time_ = now_sec - cfg.commit_cooldown_sec;
+  }
 
   const bool meets_total = static_cast<int>(total_pcd_dirty) >= cfg.min_changed_voxels;
   const bool meets_cluster =
       meets_total ||
       (total_pcd_dirty > 0 &&
        static_cast<int>(computeMaxClusterSize(pcd_occupied, pcd_cleared)) >= cfg.min_cluster_voxels);
-  const bool sync_pcd_now = meets_total || meets_cluster;
+  const bool meets_aged_small =
+      cfg.max_uncommitted_age_sec > 0.0 && total_pcd_dirty > 0 && frame_still &&
+      (now_sec - dirty_since_time_) >= cfg.max_uncommitted_age_sec;
+  const bool sync_pcd_now = meets_total || meets_cluster || meets_aged_small;
   if (!sync_pcd_now && !has_pgm_retry) return;
 
   if (now_sec - last_commit_time_ < cfg.commit_cooldown_sec) return;
@@ -1105,10 +2102,14 @@ void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
   job.map_name = map_name_;
   job.options = options_;
   job.base_map = base_map_;
+  job.base_fingerprint = base_fingerprint_;
   job.ground_grid = ground_grid_;
+  job.sub_resolution = sub_resolution_;
   job.sub_inv_resolution = sub_inv_resolution_;
+  job.l0_noise_filtered_keys = l0_noise_filtered_keys_;
   job.added_voxels = sync_pcd_now ? added_voxels_ : committed_added_voxels_;
   job.removed_subvoxels = sync_pcd_now ? removed_subvoxels_ : committed_removed_keys_;
+  job.removed_l0_fine_keys = sync_pcd_now ? removed_l0_fine_keys_ : committed_removed_fine_keys_;
   job.newly_occupied = newly_occupied;
   job.newly_cleared = newly_cleared;
   job.sync_pcd = sync_pcd_now;
@@ -1117,6 +2118,8 @@ void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
   if (sync_pcd_now) {
     inflight_added_snapshot_ = added_voxels_;
     inflight_removed_snapshot_ = removed_subvoxels_;
+    inflight_removed_fine_snapshot_ = removed_l0_fine_keys_;
+    inflight_partial_l0_snapshot_ = partial_carved_l0_voxels_;
   }
   inflight_pgm_occupied_ = std::move(newly_occupied);
   inflight_pgm_cleared_ = std::move(newly_cleared);
@@ -1131,7 +2134,17 @@ void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
             << ", total_carved=" << job.removed_subvoxels.size() << ")";
 
   commit_thread_ = std::thread([this, job = std::move(job)]() {
-    CommitResult res = executeCommitJob(job);
+    CommitResult res;
+    res.generation = job.generation;
+    try {
+      res = executeCommitJob(job);
+    } catch (const std::exception& e) {
+      LOG(ERROR) << " ---> [MapUpdate] background commit exception: " << e.what();
+      res.success = false;
+    } catch (...) {
+      LOG(ERROR) << " ---> [MapUpdate] background commit unknown exception";
+      res.success = false;
+    }
     {
       std::lock_guard<std::mutex> lock(result_mutex_);
       pending_result_ = std::make_unique<CommitResult>(std::move(res));
@@ -1162,9 +2175,13 @@ bool DynamicMapUpdater::pollCommitResult(CommitResult& out) {
   if (ready->pcd_synced) {
     committed_added_voxels_ = std::move(inflight_added_snapshot_);
     committed_removed_keys_ = std::move(inflight_removed_snapshot_);
+    committed_removed_fine_keys_ = std::move(inflight_removed_fine_snapshot_);
+    committed_partial_l0_voxels_ = std::move(inflight_partial_l0_snapshot_);
   }
   inflight_added_snapshot_.clear();
   inflight_removed_snapshot_.clear();
+  inflight_removed_fine_snapshot_.clear();
+  inflight_partial_l0_snapshot_.clear();
 
   if (ready->pgm_sync_pending) {
     for (const auto& fk : inflight_pgm_cleared_) {
@@ -1198,7 +2215,8 @@ bool DynamicMapUpdater::pollCommitResult(CommitResult& out) {
   return true;
 }
 
-bool DynamicMapUpdater::flushSyncIfNeeded(bool rebuild_reloc_targets, CommitResult* out_result) {
+bool DynamicMapUpdater::flushSyncIfNeeded(bool rebuild_reloc_targets, CommitResult* out_result,
+                                          bool force_all_dirty) {
   const auto& cfg = options_.map_update;
   if (!cfg.enable || !base_map_ || base_map_->empty()) return false;
 
@@ -1219,7 +2237,7 @@ bool DynamicMapUpdater::flushSyncIfNeeded(bool rebuild_reloc_targets, CommitResu
       total_pcd_dirty > 0 &&
       (meets_total ||
        static_cast<int>(computeMaxClusterSize(pcd_occupied, pcd_cleared)) >= cfg.min_cluster_voxels);
-  const bool sync_pcd_now = meets_total || meets_cluster;
+  const bool sync_pcd_now = meets_total || meets_cluster || (force_all_dirty && total_pcd_dirty > 0);
   if (!sync_pcd_now && !has_pgm_retry) {
     if (had_bg && out_result) {
       *out_result = std::move(completed_bg);
@@ -1247,10 +2265,14 @@ bool DynamicMapUpdater::flushSyncIfNeeded(bool rebuild_reloc_targets, CommitResu
   job.map_name = map_name_;
   job.options = options_;
   job.base_map = base_map_;
+  job.base_fingerprint = base_fingerprint_;
   job.ground_grid = ground_grid_;
+  job.sub_resolution = sub_resolution_;
   job.sub_inv_resolution = sub_inv_resolution_;
+  job.l0_noise_filtered_keys = l0_noise_filtered_keys_;
   job.added_voxels = sync_pcd_now ? added_voxels_ : committed_added_voxels_;
   job.removed_subvoxels = sync_pcd_now ? removed_subvoxels_ : committed_removed_keys_;
+  job.removed_l0_fine_keys = sync_pcd_now ? removed_l0_fine_keys_ : committed_removed_fine_keys_;
   job.newly_occupied = std::move(newly_occupied);
   job.newly_cleared = std::move(newly_cleared);
   job.sync_pcd = sync_pcd_now;
@@ -1271,6 +2293,8 @@ bool DynamicMapUpdater::flushSyncIfNeeded(bool rebuild_reloc_targets, CommitResu
   if (job.sync_pcd) {
     committed_added_voxels_ = added_voxels_;
     committed_removed_keys_ = removed_subvoxels_;
+    committed_removed_fine_keys_ = removed_l0_fine_keys_;
+    committed_partial_l0_voxels_ = partial_carved_l0_voxels_;
   } else if (had_bg) {
     // Preserve PCD and targets rebuilt by the completed background commit on a pure PGM-retry flush.
     if (completed_bg.pcd_synced) {
@@ -1326,7 +2350,10 @@ CloudPtr DynamicMapUpdater::synthesizePersistentMap(const CommitJob& job) {
     const V3 v(pt.x, pt.y, pt.z);
     if (!v.allFinite()) continue;
     const FineKey fk = (v * job.sub_inv_resolution).array().floor().cast<int>();
-    if (job.removed_subvoxels.count(fk)) continue;
+    if (job.removed_subvoxels.count(fk) || job.l0_noise_filtered_keys.count(fk)) continue;
+    if (!job.removed_l0_fine_keys.empty() && job.removed_l0_fine_keys.count(toFineSampleKey(v))) {
+      continue;
+    }
     out->points.push_back(pt);
   }
 
@@ -1428,7 +2455,7 @@ bool DynamicMapUpdater::ensureOriginBackup(const std::string& map_dir,
 
 bool DynamicMapUpdater::writePcdAtomic(const std::string& map_dir,
                                        const std::string& target_path,
-                                       const PointCloudType& cloud) {
+                                       const PointCloudType& cloud, const char* marker) {
   const fs::path patch_dir = patchDirPath(map_dir);
   std::error_code ec;
   fs::create_directories(patch_dir, ec);
@@ -1440,7 +2467,324 @@ bool DynamicMapUpdater::writePcdAtomic(const std::string& map_dir,
     fs::remove(tmp_pcd, rm_ec);
     return false;
   }
-  return replaceFileAtomic(tmp_pcd, fs::path(target_path));
+  // PCL writes a descriptive comment on line one. Preserve its byte length
+  // so the binary DATA payload retains its offset.
+  std::fstream file(tmp_pcd, std::ios::in | std::ios::out | std::ios::binary);
+  std::string first_line;
+  if (!std::getline(file, first_line) || first_line.empty() || first_line[0] != '#' ||
+      first_line.size() < std::strlen(marker)) return false;
+  std::string comment(marker);
+  comment.resize(first_line.size(), ' ');
+  file.seekp(0);
+  file.write(comment.data(), comment.size());
+  file.close();
+  if (!file) return false;
+  fs::rename(tmp_pcd, target_path, ec);
+  return !ec;
+}
+
+bool DynamicMapUpdater::writePatchStateAtomic(const CommitJob& job, const std::string& path) {
+  const fs::path patch_dir = patchDirPath(job.map_dir);
+  std::error_code ec;
+  fs::create_directories(patch_dir, ec);
+  if (ec) return false;
+
+  const fs::path dst(path);
+  const fs::path tmp = patch_dir / ("." + dst.filename().string() + ".tmp");
+
+  std::vector<std::uint8_t> buf;
+  buf.reserve(64 + job.removed_subvoxels.size() * 12 + job.removed_l0_fine_keys.size() * 12 +
+              job.added_voxels.size() * 64);
+
+  auto append_bytes = [&](const void* ptr, std::size_t n) {
+    const auto* p = static_cast<const std::uint8_t*>(ptr);
+    buf.insert(buf.end(), p, p + n);
+  };
+  auto append_u32 = [&](std::uint32_t v) { append_bytes(&v, sizeof(v)); };
+  auto append_u64 = [&](std::uint64_t v) { append_bytes(&v, sizeof(v)); };
+  auto append_i32 = [&](std::int32_t v) { append_bytes(&v, sizeof(v)); };
+  auto append_f32 = [&](float v) { append_bytes(&v, sizeof(v)); };
+  auto append_v3 = [&](const V3& v) {
+    append_f32(static_cast<float>(v.x()));
+    append_f32(static_cast<float>(v.y()));
+    append_f32(static_cast<float>(v.z()));
+  };
+
+  constexpr char kMagic[8] = {'S', 'L', 'I', 'O', 'P', 'A', 'T', '1'};
+  append_bytes(kMagic, 8);
+  append_u32(1u);
+  append_u64(job.base_fingerprint);
+  append_u64(job.base_map ? static_cast<std::uint64_t>(job.base_map->size()) : 0ull);
+  append_f32(job.sub_resolution);
+
+  append_u64(static_cast<std::uint64_t>(job.removed_subvoxels.size()));
+  for (const auto& fk : job.removed_subvoxels) {
+    append_i32(fk.x());
+    append_i32(fk.y());
+    append_i32(fk.z());
+  }
+
+  append_u64(static_cast<std::uint64_t>(job.removed_l0_fine_keys.size()));
+  for (const auto& sk : job.removed_l0_fine_keys) {
+    append_i32(sk.x());
+    append_i32(sk.y());
+    append_i32(sk.z());
+  }
+
+  append_u64(static_cast<std::uint64_t>(job.added_voxels.size()));
+  for (const auto& [fk, vox] : job.added_voxels) {
+    append_i32(fk.x());
+    append_i32(fk.y());
+    append_i32(fk.z());
+    append_u64(vox.revision);
+    append_v3(vox.centroid);
+    append_u32(static_cast<std::uint32_t>(vox.fine_points.size()));
+    for (const auto& fp : vox.fine_points) {
+      append_v3(fp);
+    }
+  }
+
+  const std::uint64_t crc = fnv1aUpdate(14695981039346656037ull, buf.data(), buf.size());
+  append_u64(crc);
+
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    ofs.close();
+    if (!ofs.good()) {
+      std::error_code rm_ec;
+      fs::remove(tmp, rm_ec);
+      return false;
+    }
+  }
+  fs::rename(tmp, dst, ec);
+  return !ec;
+}
+
+bool DynamicMapUpdater::loadPatchStateFile(const std::string& src, std::uint64_t expected_fp, std::size_t expected_pts) {
+  std::error_code ec;
+  if (!fs::exists(src, ec) || ec) return false;
+
+  std::ifstream ifs(src, std::ios::binary | std::ios::ate);
+  if (!ifs.is_open()) return false;
+  const std::streamsize total_sz = ifs.tellg();
+  if (total_sz < 40 || total_sz > 256 * 1024 * 1024) return false;
+  ifs.seekg(0, std::ios::beg);
+
+  std::vector<std::uint8_t> buf(static_cast<std::size_t>(total_sz));
+  ifs.read(reinterpret_cast<char*>(buf.data()), total_sz);
+  if (!ifs.good() && !ifs.eof()) return false;
+  if (static_cast<std::size_t>(ifs.gcount()) != buf.size()) return false;
+
+  const std::size_t payload_len = buf.size() - sizeof(std::uint64_t);
+  std::uint64_t stored_crc = 0;
+  std::memcpy(&stored_crc, buf.data() + payload_len, sizeof(stored_crc));
+  const std::uint64_t calc_crc = fnv1aUpdate(14695981039346656037ull, buf.data(), payload_len);
+  if (stored_crc != calc_crc) {
+    LOG(WARNING) << " ---> [MapUpdate] patch state checksum mismatch: " << src;
+    return false;
+  }
+
+  std::size_t pos = 0;
+  auto read_bytes = [&](void* out, std::size_t n) -> bool {
+    if (pos + n > payload_len) return false;
+    std::memcpy(out, buf.data() + pos, n);
+    pos += n;
+    return true;
+  };
+  auto read_u32 = [&](std::uint32_t& v) { return read_bytes(&v, sizeof(v)); };
+  auto read_u64 = [&](std::uint64_t& v) { return read_bytes(&v, sizeof(v)); };
+  auto read_i32 = [&](std::int32_t& v) { return read_bytes(&v, sizeof(v)); };
+  auto read_f32 = [&](float& v) { return read_bytes(&v, sizeof(v)); };
+  auto read_v3 = [&](V3& v) {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (!read_f32(x) || !read_f32(y) || !read_f32(z)) return false;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    v = V3(x, y, z);
+    return true;
+  };
+
+  char magic[8] = {};
+  std::uint32_t ver = 0;
+  std::uint64_t fp = 0, n_pts = 0;
+  float stored_sub_res = 0.0f;
+  if (!read_bytes(magic, 8) || std::memcmp(magic, "SLIOPAT1", 8) != 0) return false;
+  if (!read_u32(ver) || ver != 1u) return false;
+  if (!read_u64(fp) || !read_u64(n_pts) || !read_f32(stored_sub_res)) return false;
+  if (fp != expected_fp || n_pts != static_cast<std::uint64_t>(expected_pts)) {
+    LOG(WARNING) << " ---> [MapUpdate] patch state origin fingerprint mismatch; ignoring stale patch";
+    return false;
+  }
+  if (std::abs(stored_sub_res - sub_resolution_) > 1e-3f) {
+    LOG(WARNING) << " ---> [MapUpdate] patch state resolution mismatch (" << stored_sub_res
+                 << " vs " << sub_resolution_ << "); ignoring";
+    return false;
+  }
+
+  std::uint64_t n_rem_sub = 0;
+  if (!read_u64(n_rem_sub) || n_rem_sub > 10000000ull) return false;
+  std::unordered_set<FineKey, FineKeyHash> rem_sub;
+  rem_sub.reserve(static_cast<std::size_t>(n_rem_sub) + 8);
+  for (std::uint64_t i = 0; i < n_rem_sub; ++i) {
+    std::int32_t x = 0, y = 0, z = 0;
+    if (!read_i32(x) || !read_i32(y) || !read_i32(z)) return false;
+    const FineKey fk(x, y, z);
+    if (!l0_protected_keys_.count(fk)) rem_sub.insert(fk);
+  }
+
+  std::uint64_t n_rem_fine = 0;
+  if (!read_u64(n_rem_fine) || n_rem_fine > 20000000ull) return false;
+  std::unordered_set<FineKey, FineKeyHash> rem_fine;
+  rem_fine.reserve(static_cast<std::size_t>(n_rem_fine) + 8);
+  for (std::uint64_t i = 0; i < n_rem_fine; ++i) {
+    std::int32_t x = 0, y = 0, z = 0;
+    if (!read_i32(x) || !read_i32(y) || !read_i32(z)) return false;
+    rem_fine.emplace(x, y, z);
+  }
+
+  std::uint64_t n_added = 0;
+  if (!read_u64(n_added) || n_added > 10000000ull) return false;
+  std::unordered_map<FineKey, AddedVoxel, FineKeyHash> added;
+  added.reserve(static_cast<std::size_t>(n_added) + 8);
+  std::uint64_t max_rev = 0;
+  for (std::uint64_t i = 0; i < n_added; ++i) {
+    std::int32_t x = 0, y = 0, z = 0;
+    std::uint64_t rev = 0;
+    V3 cent = V3::Zero();
+    std::uint32_t n_fp = 0;
+    if (!read_i32(x) || !read_i32(y) || !read_i32(z)) return false;
+    if (!read_u64(rev) || !read_v3(cent) || !read_u32(n_fp) || n_fp > 32u) return false;
+    AddedVoxel vox;
+    vox.revision = rev;
+    vox.centroid = cent;
+    vox.fine_points.reserve(n_fp);
+    for (std::uint32_t j = 0; j < n_fp; ++j) {
+      V3 fp_pt = V3::Zero();
+      if (!read_v3(fp_pt)) return false;
+      vox.fine_points.push_back(fp_pt);
+    }
+    max_rev = std::max(max_rev, rev);
+    added.emplace(FineKey(x, y, z), std::move(vox));
+  }
+  if (pos != payload_len) return false;
+
+  removed_subvoxels_ = std::move(rem_sub);
+  removed_l0_fine_keys_ = std::move(rem_fine);
+  added_voxels_ = std::move(added);
+  partial_carved_l0_voxels_.clear();
+  for (const auto& [fk, samples] : l0_fine_samples_) {
+    if (removed_subvoxels_.count(fk) || l0_protected_keys_.count(fk)) continue;
+    bool any_removed = false;
+    bool any_alive = false;
+    for (const auto& s : samples) {
+      if (removed_l0_fine_keys_.count(s.sample_key)) any_removed = true;
+      else any_alive = true;
+    }
+    if (any_removed && any_alive) {
+      partial_carved_l0_voxels_[fk] = ++max_rev;
+    }
+  }
+  next_voxel_revision_ = max_rev;
+  committed_added_voxels_ = added_voxels_;
+  committed_removed_keys_ = removed_subvoxels_;
+  committed_removed_fine_keys_ = removed_l0_fine_keys_;
+  committed_partial_l0_voxels_ = partial_carved_l0_voxels_;
+  return true;
+}
+
+bool DynamicMapUpdater::restorePersistedSession(CloudPtr& effective_map) {
+  PatchSlot slot;
+  if (!readPatchSlot(fs::path(map_dir_) / map_name_, slot)) {
+    effective_map.reset();
+    return false;
+  }
+  auto missing_origin = [&]() {
+    if (slot != PatchSlot::legacy) effective_map.reset();
+    return false;
+  };
+  const fs::path orig_pcd = originPcdPath(map_dir_, map_name_);
+  std::error_code ec;
+  if (!fs::exists(orig_pcd, ec) || ec) {
+    return missing_origin();
+  }
+
+  CloudPtr origin_cloud(new PointCloudType());
+  if (pcl::io::loadPCDFile<PointType>(orig_pcd.string(), *origin_cloud) == -1) {
+    LOG(WARNING) << " ---> [MapUpdate] failed to read factory origin backup " << orig_pcd.string()
+                 << "; keeping live global.pcd as base";
+    return missing_origin();
+  }
+  std::vector<int> nan_idx;
+  origin_cloud->is_dense = false;
+  pcl::removeNaNFromPointCloud(*origin_cloud, *origin_cloud, nan_idx);
+  if (origin_cloud->empty()) return missing_origin();
+
+  // Always anchor L0 on the immutable factory origin map rather than a mutated global.pcd.
+  setBaseMap(origin_cloud);
+
+  if (loadPatchStateFile(selectedPatchPath(map_dir_, map_name_, slot).string(), base_fingerprint_, base_map_->size())) {
+    CommitJob synth;
+    synth.base_map = base_map_;
+    synth.sub_inv_resolution = sub_inv_resolution_;
+    synth.l0_noise_filtered_keys = l0_noise_filtered_keys_;
+    synth.added_voxels = added_voxels_;
+    synth.removed_subvoxels = removed_subvoxels_;
+    synth.removed_l0_fine_keys = removed_l0_fine_keys_;
+    effective_map = synthesizePersistentMap(synth);
+    LOG(INFO) << " ---> [MapUpdate] restored factory L0 (" << base_map_->size()
+              << " pts) + persisted L1 patch (+L1=" << added_voxels_.size()
+              << ", -L0=" << removed_subvoxels_.size() << ")";
+    return true;
+  }
+
+  if (slot != PatchSlot::legacy) {
+    LOG(ERROR) << " ---> [MapUpdate] committed patch is missing or invalid";
+    effective_map.reset();
+    return false;
+  }
+
+  // Legacy migration fallback: `origin.pcd` exists from a prior version without `.patch.bin`.
+  // Recover L1 additions and L0 deletions conservatively relative to `origin_cloud` so L1 points
+  // in `effective_map` do not masquerade as L0 anchors.
+  if (effective_map && !effective_map->empty()) {
+    std::unordered_set<FineKey, FineKeyHash> live_keys;
+    live_keys.reserve(effective_map->size() / 2 + 16);
+    std::unordered_map<FineKey, VV3, FineKeyHash> extra_samples;
+
+    for (const auto& pt : effective_map->points) {
+      const V3 v(pt.x, pt.y, pt.z);
+      if (!v.allFinite()) continue;
+      const FineKey fk = (v * sub_inv_resolution_).array().floor().cast<int>();
+      live_keys.insert(fk);
+      if (!l0_centroids_.count(fk)) {
+        mergeFineSample(extra_samples[fk], v);
+      }
+    }
+
+    added_voxels_.clear();
+    removed_subvoxels_.clear();
+    for (auto& [fk, fps] : extra_samples) {
+      if (fps.empty()) continue;
+      AddedVoxel av;
+      av.revision = ++next_voxel_revision_;
+      V3 sum = V3::Zero();
+      for (const auto& p : fps) sum += p;
+      av.centroid = sum / static_cast<scalar>(fps.size());
+      av.fine_points = std::move(fps);
+      added_voxels_.emplace(fk, std::move(av));
+    }
+    for (const auto& [fk, cent] : l0_centroids_) {
+      if (!l0_protected_keys_.count(fk) && !live_keys.count(fk)) {
+        removed_subvoxels_.insert(fk);
+      }
+    }
+    committed_added_voxels_ = added_voxels_;
+    committed_removed_keys_ = removed_subvoxels_;
+    LOG(INFO) << " ---> [MapUpdate] migrated legacy patched map against factory L0 (+L1="
+              << added_voxels_.size() << ", -L0=" << removed_subvoxels_.size() << ")";
+  }
+  return true;
 }
 
 DynamicMapUpdater::PgmSyncStatus DynamicMapUpdater::syncPgmMap(const CommitJob& job,
@@ -1714,7 +3058,16 @@ DynamicMapUpdater::CommitResult DynamicMapUpdater::executeCommitJob(const Commit
     }
 
     const std::string target_pcd = (fs::path(job.map_dir) / job.map_name).string();
-    if (!writePcdAtomic(job.map_dir, target_pcd, *res.updated_map)) {
+    PatchSlot current;
+    if (!readPatchSlot(target_pcd, current)) return res;
+    const auto next = current == PatchSlot::a ? PatchSlot::b : PatchSlot::a;
+    const auto patch = selectedPatchPath(job.map_dir, job.map_name, next);
+    if (!writePatchStateAtomic(job, patch.string())) {
+      LOG(ERROR) << " ---> [MapUpdate] failed to stage patch: " << patch;
+      return res;
+    }
+    if (!writePcdAtomic(job.map_dir, target_pcd, *res.updated_map,
+                        next == PatchSlot::a ? kSlotA : kSlotB)) {
       LOG(ERROR) << " ---> [MapUpdate] failed to atomically write updated PCD: " << target_pcd;
       return res;
     }
@@ -1801,6 +3154,13 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
       return false;
     }
 
+    const fs::path target_patch = patchStatePath(map_dir_, map_name_);
+    const bool has_target_patch = fs::exists(target_patch, ec);
+    if (ec) {
+      message = "Failed to inspect " + target_patch.string() + ": " + ec.message();
+      return false;
+    }
+
     CloudPtr loaded(new PointCloudType());
     if (pcl::io::loadPCDFile<PointType>(orig_pcd.string(), *loaded) == -1) {
       message = "Failed to load origin PCD backup " + orig_pcd.string();
@@ -1820,10 +3180,11 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
     const fs::path rb_pcd = patch_dir / ".rollback.pcd.tmp";
     const fs::path rb_pgm = patch_dir / ".rollback.pgm.tmp";
     const fs::path rb_yaml = patch_dir / ".rollback.yaml.tmp";
+    const fs::path rb_patch = patch_dir / ".rollback.patch.tmp";
 
     auto cleanup_temps = [&]() {
       std::error_code rm_ec;
-      for (const auto& p : {stage_pcd, stage_pgm, stage_yaml, rb_pcd, rb_pgm, rb_yaml}) {
+      for (const auto& p : {stage_pcd, stage_pgm, stage_yaml, rb_pcd, rb_pgm, rb_yaml, rb_patch}) {
         fs::remove(p, rm_ec);
       }
     };
@@ -1852,14 +3213,21 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
         !stage_copy(target_yaml, rb_yaml, "rollback YAML")) {
       return false;
     }
+    if (has_target_patch && !stage_copy(target_patch, rb_patch, "rollback patch state")) {
+      return false;
+    }
 
     // Phase 2: Apply staged replacements/removals with rollback if any step fails.
     bool pcd_modified = false;
     bool pgm_modified = false;
     bool pgm_removed = false;
+    bool patch_removed = false;
 
     auto rollback_live = [&]() {
       std::error_code rb_ec;
+      if (patch_removed && has_target_patch) {
+        replaceFileAtomic(rb_patch, target_patch);
+      }
       if (pgm_modified) {
         if (has_target_pgm) {
           replaceFileAtomic(rb_pgm, target_pgm);
@@ -1873,6 +3241,8 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
             // Live PCD could not be rolled back; mark L1 state uncommitted so next flush repairs it.
             committed_added_voxels_.clear();
             committed_removed_keys_.clear();
+            committed_removed_fine_keys_.clear();
+            committed_partial_l0_voxels_.clear();
           }
         } else {
           fs::remove(target_pcd, rb_ec);
@@ -1927,7 +3297,26 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
       }
     }
 
+    if (has_target_patch) {
+      std::error_code rm_ec;
+      fs::remove(target_patch, rm_ec);
+      if (rm_ec && fs::exists(target_patch, ec)) {
+        message = "Failed to remove persisted patch state " + target_patch.string();
+        pgm_restored = false;
+        out_yaml_path.clear();
+        rollback_live();
+        return false;
+      }
+      patch_removed = true;
+    }
+
     cleanup_temps();
+    // The restored origin no longer references either slot.
+    for (auto slot : {PatchSlot::a, PatchSlot::b}) {
+      const auto obsolete = selectedPatchPath(map_dir_, map_name_, slot);
+      fs::remove(obsolete, ec);
+      if (ec) LOG(WARNING) << "Failed to remove inactive patch " << obsolete << ": " << ec.message();
+    }
     setBaseMap(loaded);
     restored_map = loaded;
     message = "Restored global.pcd" +
@@ -1944,24 +3333,36 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
   }
 
   ++generation_;
+  ++tracking_epoch_;
   {
     std::lock_guard<std::mutex> lock(result_mutex_);
     pending_result_.reset();
   }
   added_voxels_.clear();
   removed_subvoxels_.clear();
+  removed_l0_fine_keys_.clear();
+  partial_carved_l0_voxels_.clear();
   pending_add_.clear();
   carve_miss_.clear();
+  carve_fine_miss_.clear();
+  orphan_fov_miss_.clear();
+  quarantined_adds_.clear();
+  quarantined_carves_.clear();
   committed_added_voxels_.clear();
   committed_removed_keys_.clear();
+  committed_removed_fine_keys_.clear();
+  committed_partial_l0_voxels_.clear();
   inflight_added_snapshot_.clear();
   inflight_removed_snapshot_.clear();
+  inflight_removed_fine_snapshot_.clear();
+  inflight_partial_l0_snapshot_.clear();
   pgm_retry_occupied_.clear();
   pgm_retry_cleared_.clear();
   inflight_pgm_occupied_.clear();
   inflight_pgm_cleared_.clear();
   has_last_kf_ = false;
   last_cleanup_stamp_ = -1.0;
+  last_commit_time_ = -1e9;
   dirty_since_time_ = -1.0;
 
   return true;
@@ -1969,7 +3370,8 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
 
 CloudPtr DynamicMapUpdater::buildPatchDebugCloud() const {
   CloudPtr cloud(new PointCloudType());
-  cloud->points.reserve(added_voxels_.size() + removed_subvoxels_.size());
+  cloud->points.reserve(added_voxels_.size() + removed_subvoxels_.size() +
+                        partial_carved_l0_voxels_.size());
 
   for (const auto& [fk, vox] : added_voxels_) {
     PointType p;
@@ -1990,6 +3392,19 @@ CloudPtr DynamicMapUpdater::buildPatchDebugCloud() const {
     p.y = static_cast<float>(pos.y());
     p.z = static_cast<float>(pos.z());
     p.intensity = -1.0f;
+    cloud->points.push_back(p);
+  }
+  for (const auto& [fk, rev] : partial_carved_l0_voxels_) {
+    if (added_voxels_.count(fk) || removed_subvoxels_.count(fk)) continue;
+    V3 pos = (fk.cast<scalar>() + V3::Constant(scalar(0.5))) * sub_resolution_;
+    if (auto it = l0_centroids_.find(fk); it != l0_centroids_.end()) {
+      pos = it->second;
+    }
+    PointType p;
+    p.x = static_cast<float>(pos.x());
+    p.y = static_cast<float>(pos.y());
+    p.z = static_cast<float>(pos.z());
+    p.intensity = -0.5f;
     cloud->points.push_back(p);
   }
 

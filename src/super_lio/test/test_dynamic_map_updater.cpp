@@ -200,6 +200,50 @@ TEST_F(DynamicMapUpdaterTest, AtomicReplaceFailureIsNotMaskedByTempCleanup) {
   EXPECT_FALSE(updater.resetToOrigin(restored, yaml_path, pgm_restored, msg));
 }
 
+TEST_F(DynamicMapUpdaterTest, CommitPublishesOnlyThePatchSelectedByTheLivePcd) {
+  TempMapDir tmp;
+  const auto base = makeRoomMap();
+  const auto pcd = tmp.path() / "global.pcd";
+  ASSERT_EQ(pcl::io::savePCDFileBinary(pcd.string(), *base), 0);
+  auto opts = makeFastTestOptions();
+  opts.map_update.pgm.enable = false;
+  DynamicMapUpdater updater(tmp.path().string(), "global.pcd", opts);
+  updater.setBaseMap(base);
+  DynamicMapUpdater::OctVoxMapType ivox({0.5f, 100000});
+  updater.populateIndex(ivox, {});
+  auto add = [&](double stamp, const V3& point) {
+    for (int frame = 0; frame < 2; ++frame) {
+      V3 pos(0, frame * 0.3, 0);
+      auto scan = makeWorldPointScan(point, pos);
+      updater.processScan(makeScanInput(stamp + frame, pos, &scan), ivox);
+    }
+  };
+  auto check_restart = [&](std::size_t additions) {
+    CloudPtr live(new PointCloudType());
+    ASSERT_EQ(pcl::io::loadPCDFile(pcd.string(), *live), 0);
+    DynamicMapUpdater restarted(tmp.path().string(), "global.pcd", opts);
+    ASSERT_TRUE(restarted.restorePersistedSession(live));
+    EXPECT_EQ(restarted.addedCount(), additions);
+  };
+
+  add(1, V3(2.1, 0.1, 0.5));
+  ASSERT_TRUE(updater.flushSyncIfNeeded());
+  const auto previous = tmp.path() / "previous.pcd";
+  fs::copy_file(pcd, previous);
+  add(3, V3(2.1, 1.1, 0.5));
+  const auto second_slot = tmp.path() / "patch/global.patch.bin.b";
+  fs::create_directory(second_slot);
+  EXPECT_FALSE(updater.flushSyncIfNeeded());
+  check_restart(1);
+  fs::remove(second_slot);
+  ASSERT_TRUE(updater.flushSyncIfNeeded());
+  check_restart(2);
+
+  // Both patches are on disk, but the second PCD rename has not happened.
+  fs::copy_file(previous, pcd, fs::copy_options::overwrite_existing);
+  check_restart(1);
+}
+
 // P2 #2: Existing map.yaml with nonzero origin yaw must project and carve in rotated grid coords.
 TEST_F(DynamicMapUpdaterTest, OccupancySyncHonorsOriginYawRotation) {
   TempMapDir tmp;

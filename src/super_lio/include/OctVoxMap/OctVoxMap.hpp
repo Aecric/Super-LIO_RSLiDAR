@@ -28,24 +28,26 @@ namespace LI2Sup{
 template<int K, typename Point>
 class KNNHeap {
 public:
-  KNNHeap() : count(0), worst_(0), max_dist2_(0.0f) {
+  KNNHeap() : count(0), worst_(0), base_mask_(0), max_dist2_(0.0f) {
     memset(dist2_, 0, sizeof(dist2_));
   }
 
   void reset() {
     count = 0;
     worst_ = 0;
+    base_mask_ = 0;
     max_dist2_ = 0.0f;
     memset(dist2_, 0, sizeof(dist2_));
   }
 
   uint8_t count;
   uint8_t worst_;
+  uint8_t base_mask_;
   float max_dist2_;
   float dist2_[K];
   std::array<Point, K> points_;
 
-  inline void try_insert(float dist2, const Point& pt) {
+  inline void try_insert(float dist2, const Point& pt, bool is_base = false) {
     const bool not_full = (count < K);
     const bool should_insert = not_full || (dist2 < max_dist2_);
     
@@ -54,6 +56,11 @@ public:
       
       dist2_[insert_idx] = dist2;
       points_[insert_idx] = pt;
+      if (is_base) {
+        base_mask_ |= static_cast<uint8_t>(1u << insert_idx);
+      } else {
+        base_mask_ &= static_cast<uint8_t>(~(1u << insert_idx));
+      }
       
       if (not_full) {
         count++;
@@ -65,6 +72,14 @@ public:
         update_worst_unrolled();
       }
     }
+  }
+
+  inline int baseCount() const {
+    int n = 0;
+    for (uint8_t i = 0; i < count; ++i) {
+      if ((base_mask_ & static_cast<uint8_t>(1u << i)) != 0) ++n;
+    }
+    return n;
   }
 
 private:
@@ -248,6 +263,9 @@ public:
   bool upsertSubVoxel(const KEY& fine_key, const Point& pt, bool is_base = false);
   bool eraseSubVoxel(const KEY& fine_key);
   bool getSubVoxel(const KEY& fine_key, Point& pt, bool* is_base = nullptr) const;
+  bool hasCoarseVoxel(const KEY& coarse_key) const {
+    return grids_.find(coarse_key) != grids_.end();
+  }
   /// True when the immediate 2x2x2 OctVox neighborhood around `point` is
   /// predominantly supported by L0 base-map sub-voxels.
   bool hasBaseSupport(const Point& point) const;
@@ -535,7 +553,7 @@ void OctVoxMap<Point, Scalar>::getTopK(const Point& point, KNNHeapType& top_K) c
             uint8_t _local_idx = (*group_it++)^local_idx;
             if (voxel_ptr->getPoint(_local_idx, __sub_point)) {
               const float dist2 = (__sub_point - point).squaredNorm();
-              top_K.try_insert(dist2, __sub_point);
+              top_K.try_insert(dist2, __sub_point, voxel_ptr->isBase(_local_idx));
             }
           }
         }
@@ -552,7 +570,7 @@ void OctVoxMap<Point, Scalar>::getTopK(const Point& point, KNNHeapType& top_K) c
           const uint8_t _local_idx = (*group_it++)^local_idx;
           if (voxel_ptr->getPoint(_local_idx, __sub_point)) {
             float dist2 = (__sub_point - point).squaredNorm();
-            top_K.try_insert(dist2, __sub_point);
+            top_K.try_insert(dist2, __sub_point, voxel_ptr->isBase(_local_idx));
           }
         }
       }
@@ -586,7 +604,7 @@ void OctVoxMap<Point, Scalar>::getTopK_VN(const Point& point, KNNHeapType& top_K
     for(uint8_t _i = 0; _i < 8; ++_i) {
       if(!voxel->getPoint(_i, pt)) continue;
       float dist2 = (pt - point).squaredNorm();
-      top_K.try_insert(dist2, pt);
+      top_K.try_insert(dist2, pt, voxel->isBase(_i));
     }
   }
 }

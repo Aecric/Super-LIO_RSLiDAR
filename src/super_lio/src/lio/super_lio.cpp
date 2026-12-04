@@ -88,6 +88,10 @@ void SuperLIO::init(){
   }
   
   points_world_v3_.reserve(21000);
+  effect_mask_.assign(20000, 0);
+  effect_knn_mask_.assign(20000, 0);
+  effect_base_mask_.assign(20000, 0);
+  effect_errors_.assign(20000, 0.0f);
   abcd_vec_.resize(20000);
   effect_knn_idxs_.resize(20000);
   voxel_grid_fliter_.setLeafSize(g_voxel_fliter_size);
@@ -122,6 +126,8 @@ void SuperLIO::Reset(){
   data_wrapper_->clear();
 
   scan_undistort_full_->clear();
+  scan_ray_origins_imu_.clear();
+  scan_undistort_valid_.clear();
   ds_undistort_->clear();
   world_pc_->clear();
   ds_world_->clear();
@@ -550,12 +556,18 @@ void SuperLIO::Propagation_Undistort(){
   propagate_states_.emplace_back(kf_->GetDynamicState());
   kf_->SetObsTime(measures_.lidar.end_time);
   for (auto &imu : measures_.imu) {
-    kf_->Predict(imu);
-    propagate_states_.emplace_back(kf_->GetDynamicState());
+    if (kf_->Predict(imu)) {
+      const auto dyn = kf_->GetDynamicState();
+      if (propagate_states_.empty() || dyn.time > propagate_states_.back().time + 1e-7) {
+        propagate_states_.emplace_back(dyn);
+      } else {
+        propagate_states_.back() = dyn;
+      }
+    }
   }
 
-  static const M3 TLI_R = g_lidar_imu.R_;
-  static const V3 TLI_t = g_lidar_imu.t_;
+  const M3 TLI_R = g_lidar_imu.R_;
+  const V3 TLI_t = g_lidar_imu.t_;
   const SE3 T_end = kf_->GetSE3();
   const M3  R_inv = T_end.R_.transpose();
   const V3  T_end_t = T_end.t_;
@@ -563,51 +575,85 @@ void SuperLIO::Propagation_Undistort(){
   auto& raw_pc = measures_.lidar.pc;
 
   std::size_t ptsize = raw_pc->points.size();
-  scan_undistort_full_->resize(ptsize); 
+  scan_undistort_full_->resize(ptsize);
+  scan_ray_origins_imu_.resize(ptsize, TLI_t);
+  scan_undistort_valid_.assign(ptsize, 0);
+
+  const bool has_bracket = propagate_states_.size() >= 2 &&
+                           propagate_states_.back().time > propagate_states_.front().time + 1e-7;
+  const double min_cov_time = propagate_states_.empty() ? 0.0 : (propagate_states_.front().time - 0.005);
+  const double max_cov_time = propagate_states_.empty() ? -1.0 : (propagate_states_.back().time + 0.005);
 
   tbb::parallel_for(
   tbb::blocked_range<size_t>(0, ptsize),
   [&](const tbb::blocked_range<size_t>& r) {
-    M3 R_h, R_t; V3 p_h, v_h, acc_t, w_t;
+    M3 R_h, R_t; V3 p_h, v_h, acc_t;
     for (size_t idx = r.begin(); idx < r.end(); ++idx) {  
       auto& pt_full = scan_undistort_full_->points[idx];
       const auto& pt = raw_pc->points[idx];
       pt_full.intensity = pt.intensity;
       double query_time = start_time + pt.offset_time;
-      if (query_time > propagate_states_.back().time) {
+      if (!has_bracket || !std::isfinite(query_time) ||
+          query_time < min_cov_time || query_time > max_cov_time) {
         V3 raw(pt.x, pt.y, pt.z);
         V3 eigen_point = TLI_R * raw + TLI_t;
         pt_full.x = eigen_point[0];
         pt_full.y = eigen_point[1];
         pt_full.z = eigen_point[2];
+        scan_ray_origins_imu_[idx] = TLI_t;
+        scan_undistort_valid_[idx] = 0;
         continue;
       }
-      auto match_iter = propagate_states_.begin();
-      for (auto iter = propagate_states_.begin(); iter != propagate_states_.end(); ++iter) {
-        auto next_iter = std::next(iter);
-        if (iter->time < query_time && next_iter->time >= query_time) {
-          match_iter = iter;
-          break;
-        }
+      if (query_time <= propagate_states_.front().time) {
+        const auto& st0 = propagate_states_.front();
+        const V3 t_ei = st0.p - T_end_t;
+        const V3 raw(pt.x, pt.y, pt.z);
+        const V3 eigen_point = R_inv * (st0.R * (TLI_R * raw + TLI_t) + t_ei);
+        pt_full.x = eigen_point[0];
+        pt_full.y = eigen_point[1];
+        pt_full.z = eigen_point[2];
+        scan_ray_origins_imu_[idx] = R_inv * (st0.R * TLI_t + t_ei);
+        scan_undistort_valid_[idx] = 1;
+        continue;
       }
-      auto match_iter_n = std::next(match_iter);
+      if (query_time >= propagate_states_.back().time) {
+        const auto& st1 = propagate_states_.back();
+        const V3 t_ei = st1.p - T_end_t;
+        const V3 raw(pt.x, pt.y, pt.z);
+        const V3 eigen_point = R_inv * (st1.R * (TLI_R * raw + TLI_t) + t_ei);
+        pt_full.x = eigen_point[0];
+        pt_full.y = eigen_point[1];
+        pt_full.z = eigen_point[2];
+        scan_ray_origins_imu_[idx] = R_inv * (st1.R * TLI_t + t_ei);
+        scan_undistort_valid_[idx] = 1;
+        continue;
+      }
+      auto upper = std::upper_bound(
+          propagate_states_.begin(), propagate_states_.end(), query_time,
+          [](double qt, const DynamicState& st) { return qt < st.time; });
+      if (upper == propagate_states_.begin()) upper = std::next(propagate_states_.begin());
+      if (upper == propagate_states_.end()) upper = std::prev(propagate_states_.end());
+      auto match_iter = std::prev(upper);
+      auto match_iter_n = upper;
       double dt = match_iter_n->time - match_iter->time;
-      double tau = query_time - match_iter->time;
-      double s   = tau / dt;
+      double tau = std::clamp(query_time - match_iter->time, 0.0, std::max(0.0, dt));
+      double s = (dt > 1e-7) ? std::clamp(tau / dt, 0.0, 1.0) : 0.0;
       R_h = match_iter->R;
       R_t = match_iter_n->R;
       p_h = match_iter->p;
       v_h = match_iter->v;
       acc_t = match_iter_n->a;
-      w_t = match_iter_n->w;
       M3 R_i = Quat(R_h).slerp(s, Quat(R_t)).toRotationMatrix();
       V3 p_i = p_h + v_h * tau + 0.5 * acc_t * tau * tau;
       V3 t_ei = p_i - T_end_t;
       V3 raw(pt.x, pt.y, pt.z);
-      V3 eigen_point = R_inv * (R_i * (TLI_R * raw + TLI_t) + t_ei);
+      V3 lidar_in_world_rot = R_i * (TLI_R * raw + TLI_t);
+      V3 eigen_point = R_inv * (lidar_in_world_rot + t_ei);
       pt_full.x = eigen_point[0];
       pt_full.y = eigen_point[1];
       pt_full.z = eigen_point[2];
+      scan_ray_origins_imu_[idx] = R_inv * (R_i * TLI_t + t_ei);
+      scan_undistort_valid_[idx] = 1;
     }
   });
 }
@@ -632,6 +678,14 @@ void SuperLIO::Observe(){
   static std::vector<float> _lengths;
   points_body_v3_.resize(ptsize);
   _lengths.resize(ptsize);
+  if (ptsize > effect_mask_.size()) {
+    effect_mask_.resize(ptsize, 0);
+    effect_knn_mask_.resize(ptsize, 0);
+    effect_base_mask_.resize(ptsize, 0);
+    effect_errors_.resize(ptsize, 0.0f);
+    abcd_vec_.resize(ptsize);
+    effect_knn_idxs_.resize(ptsize);
+  }
 
   effect_knn_num_ = ptsize;
   std::iota(effect_knn_idxs_.begin(), effect_knn_idxs_.begin() + ptsize, 0);
@@ -640,6 +694,10 @@ void SuperLIO::Observe(){
     const auto& point_body_pcl = ds_undistort_->points[i];
     points_body_v3_[i] = V3(point_body_pcl.x, point_body_pcl.y, point_body_pcl.z);
     _lengths[i] = points_body_v3_[i].norm();
+    effect_mask_[i] = 0;
+    effect_knn_mask_[i] = 0;
+    effect_base_mask_[i] = 0;
+    effect_errors_[i] = 0.0f;
   }
 
   ivox_->reset_max_group();
@@ -666,20 +724,24 @@ void SuperLIO::Observe(){
             top_K.reset();
             ivox_->getTopK(point_world, top_K);
             if(top_K.count < 4){
-              effect_mask_[idx] = false;
-              effect_knn_mask_[idx] = false;
+              effect_mask_[idx] = 0;
+              effect_knn_mask_[idx] = 0;
+              effect_base_mask_[idx] = 0;
               continue;
             }
-            effect_knn_mask_[idx] = true;
-            effect_mask_[idx] = calc_plane_coeff(top_K.count, top_K.points_, abcd_vec_[idx]);
+            effect_knn_mask_[idx] = 1;
+            const int base_cnt = top_K.baseCount();
+            effect_base_mask_[idx] = (base_cnt >= 2 && base_cnt * 2 >= static_cast<int>(top_K.count)) ? 1 : 0;
+            effect_mask_[idx] = calc_plane_coeff(top_K.count, top_K.points_, abcd_vec_[idx]) ? 1 : 0;
           }
 
           if(!effect_mask_[idx]) continue;
 
           auto& abcd = abcd_vec_[idx];
           scalar error;
-          effect_mask_[idx] = compute_error(abcd, point_world, _lengths[idx], error);
+          effect_mask_[idx] = compute_error(abcd, point_world, _lengths[idx], error) ? 1 : 0;
           if(!effect_mask_[idx]) continue;
+          effect_errors_[idx] = static_cast<float>(error);
           
           {
             V3d normvec(abcd[0], abcd[1], abcd[2]);
