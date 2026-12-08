@@ -442,6 +442,14 @@ bool ROSWrapper::takeVehicleUpdate(VV3& points, scalar& yaw) {
 
 void ROSWrapper::publishLocalization(const NavState& state) {
   const builtin_interfaces::msg::Time stamp = rclcpp::Time(static_cast<int64_t>(state.timestamp * 1e9));
+  if (cb_probe_) {
+    const double pose_age_ms = (now().seconds() - state.timestamp) * 1000.0;
+    if (pose_age_ms >= 200) {
+      RCLCPP_WARN_THROTTLE(get_logger(), diagnostic_clock_, 250,
+          "[LocLatency] output_pose_age_ms=%.1f lidar_queue=%zu imu_queue=%zu",
+          pose_age_ms, lidar_buffer_.size(), imu_buffer_.size());
+    }
+  }
   const SE3 map_lidar = SE3(state.R, state.p) * g_lidar_imu;
   const Quat q(map_lidar.R_);
   nav_msgs::msg::Odometry odom;

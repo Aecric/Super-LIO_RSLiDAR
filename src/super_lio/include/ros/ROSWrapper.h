@@ -48,6 +48,7 @@
 #include "super_lio_loop_msgs/srv/get_corrected_poses.hpp"
 
 
+#include "ros/imu_latency_probe.h"
 #include "lio/params.h"
 #include "basic/alias.h"
 #include "basic/logs.h"
@@ -160,7 +161,16 @@ public:
     return cb_sensor_;
   }
 
+  rclcpp::CallbackGroup::SharedPtr imuProbeGroup() const { return cb_probe_; }
+
 private:
+  void recordImuArrival(bool independent, const sensor_msgs::msg::Imu& msg,
+                        const rclcpp::MessageInfo& info);
+  rclcpp::CallbackGroup::SharedPtr cb_probe_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_probe_;
+  ImuLatencyProbe imu_probe_;
+  std::mutex imu_probe_log_mutex_;
+  rclcpp::Clock diagnostic_clock_{RCL_STEADY_TIME};
   void imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg);
   void livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg);
   void stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr msg);

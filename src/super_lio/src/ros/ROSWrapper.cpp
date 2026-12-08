@@ -360,8 +360,21 @@ void ROSWrapper::createSensorSubscriptions(){
   sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(
       g_imu_topic,
       imu_qos,
-      std::bind(&ROSWrapper::imuHandler, this, std::placeholders::_1),
+      [this](sensor_msgs::msg::Imu::SharedPtr msg, const rclcpp::MessageInfo& info) {
+        if (cb_probe_) recordImuArrival(false, *msg, info);
+        imuHandler(msg);
+      },
       sub_opt);
+
+  if (cb_probe_) {
+    auto probe_opt = sub_opt;
+    probe_opt.callback_group = cb_probe_;
+    sub_probe_ = create_subscription<sensor_msgs::msg::Imu>(
+        g_imu_topic, imu_qos,
+        [this](sensor_msgs::msg::Imu::ConstSharedPtr msg, const rclcpp::MessageInfo& info) {
+          recordImuArrival(true, *msg, info);
+        }, probe_opt);
+  }
 
   if (g_lidar_type == LID_TYPE::LIVOX) {
     sub_lidar_ =
@@ -382,6 +395,7 @@ void ROSWrapper::createSensorSubscriptions(){
 
 
 void ROSWrapper::destroySensorSubscriptions(){
+  sub_probe_.reset();
   sub_imu_.reset();
   sub_lidar_.reset();
   sub_lidar_std_.reset();
@@ -414,6 +428,9 @@ void ROSWrapper::setupIO(){
   cb_sensor_ = this->create_callback_group(
       rclcpp::CallbackGroupType::MutuallyExclusive);
 
+  if (localization_ && declare_parameter<bool>("runtime.imu_latency_probe", true)) {
+    cb_probe_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+  }
   active_.store(g_start_active, std::memory_order_release);
   if (g_start_active) {
     createSensorSubscriptions();
@@ -483,6 +500,29 @@ void ROSWrapper::setupIO(){
       std::make_shared<tf2_ros::TransformBroadcaster>(this);
 }
 
+
+void ROSWrapper::recordImuArrival(bool independent, const sensor_msgs::msg::Imu& msg,
+                                  const rclcpp::MessageInfo& info) {
+  const ImuLatencyProbe::Arrival arrival{ImuLatencyProbe::Clock::now(), now().nanoseconds()};
+  const auto sample = imu_probe_.observe(independent, rclcpp::Time(msg.header.stamp).nanoseconds(),
+                                         info.get_rmw_message_info().source_timestamp, arrival);
+  if (!sample) return;
+  const double probe_age = (sample->probe.ros_ns - sample->stamp_ns) / 1e6;
+  const double handler_age = (sample->handler.ros_ns - sample->stamp_ns) / 1e6;
+  const double extra = std::chrono::duration<double, std::milli>(
+      sample->handler.steady - sample->probe.steady).count();
+  std::lock_guard<std::mutex> lock(imu_probe_log_mutex_);
+  if (handler_age >= 100 || probe_age >= 100 || std::abs(extra) >= 100) {
+    RCLCPP_WARN_THROTTLE(get_logger(), diagnostic_clock_, 250,
+        "[ImuLatency] stamp_ns=%lld dds_write_ns=%lld probe_age_ms=%.1f handler_age_ms=%.1f handler_minus_probe_ms=%.1f",
+        static_cast<long long>(sample->stamp_ns), static_cast<long long>(sample->source_ns),
+        probe_age, handler_age, extra);
+  } else {
+    RCLCPP_INFO_THROTTLE(get_logger(), diagnostic_clock_, 10000,
+        "[ImuLatency] paired baseline probe_age_ms=%.1f handler_age_ms=%.1f handler_minus_probe_ms=%.1f",
+        probe_age, handler_age, extra);
+  }
+}
 
 void ROSWrapper::imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg){
   last_imu_received_ = now().seconds();
