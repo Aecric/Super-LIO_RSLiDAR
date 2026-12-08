@@ -1919,11 +1919,11 @@ bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType&
       bool is_base = false;
       if (!ivox.getSubVoxel(fk, vox_pt, &is_base)) return;
       if (input.in_vehicle_zone && input.in_vehicle_zone(vox_pt)) return;
-      if (!check_isolated_midair(fk, vox_pt, is_base)) return;
 
       const V3 rel = vox_pt - fallback_origin;
       const float dist = static_cast<float>(rel.norm());
       if (dist < min_fov_r || dist > max_fov_r) return;
+      if (!check_isolated_midair(fk, vox_pt, is_base)) return;
       const Eigen::Vector3f dir_f = (rel / static_cast<scalar>(dist)).cast<float>();
       const float el = std::asin(std::clamp(dir_f.z(), -1.0f, 1.0f));
       if (el <= scan_min_el + 0.04f || el >= scan_max_el - 0.04f) return;
@@ -2058,9 +2058,8 @@ void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
   std::unordered_set<FineKey, FineKeyHash> pcd_occupied;
   std::unordered_set<FineKey, FineKeyHash> pcd_cleared;
   computeDirtySets(pcd_occupied, pcd_cleared);
-  std::unordered_set<FineKey, FineKeyHash> pcd_dirty_union = pcd_occupied;
-  pcd_dirty_union.insert(pcd_cleared.begin(), pcd_cleared.end());
-  const std::size_t total_pcd_dirty = pcd_dirty_union.size();
+  std::size_t total_pcd_dirty = pcd_occupied.size();
+  for (const auto& key : pcd_cleared) total_pcd_dirty += !pcd_occupied.count(key);
   const bool has_pgm_retry = !pgm_retry_occupied_.empty() || !pgm_retry_cleared_.empty();
   if (total_pcd_dirty == 0 && !has_pgm_retry) {
     dirty_since_time_ = -1.0;
@@ -2070,6 +2069,9 @@ void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
   if (now_sec < last_commit_time_) {
     last_commit_time_ = now_sec - cfg.commit_cooldown_sec;
   }
+
+  if (now_sec - last_commit_time_ < cfg.commit_cooldown_sec) return;
+  if (!frame_still && (now_sec - dirty_since_time_) < cfg.max_commit_defer_sec) return;
 
   const bool meets_total = static_cast<int>(total_pcd_dirty) >= cfg.min_changed_voxels;
   const bool meets_cluster =
@@ -2081,9 +2083,6 @@ void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
       (now_sec - dirty_since_time_) >= cfg.max_uncommitted_age_sec;
   const bool sync_pcd_now = meets_total || meets_cluster || meets_aged_small;
   if (!sync_pcd_now && !has_pgm_retry) return;
-
-  if (now_sec - last_commit_time_ < cfg.commit_cooldown_sec) return;
-  if (!frame_still && (now_sec - dirty_since_time_) < cfg.max_commit_defer_sec) return;
 
   joinCommitThread();
 

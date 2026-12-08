@@ -878,18 +878,26 @@ void SuperLIOReLoc::updateDynamicMap() {
   const auto state = kf_->GetSysState();
   if (!state.p.allFinite() || !state.R.R_.allFinite() || !state.v.allFinite() || !state.bg.allFinite()) return;
 
+  const auto& cfg = data_wrapper_->relocOptions().map_update;
+  const bool collect_evidence = !frame_still_ &&
+      !(cfg.pause_during_driverseat && data_wrapper_->vehicleCollecting());
   std::size_t matched = 0;
   std::size_t base_matched = 0;
   int base_wall_matched = 0;
   double sq_err_sum = 0.0;
   std::unordered_map<Eigen::Vector2i, std::pair<Eigen::Matrix2d, int>, DynamicMapUpdater::Grid2DHash>
       wall_blocks;
-  wall_blocks.reserve(64);
+  if (collect_evidence) wall_blocks.reserve(64);
 
   for (std::size_t i = 0; i < effect_knn_num_; ++i) {
     const int idx = effect_knn_idxs_[i];
     if (!effect_mask_[idx]) continue;
     ++matched;
+    if (!collect_evidence) {
+      // The commit scheduler only needs the healthy-scan gate on these frames.
+      if (matched >= 10) break;
+      continue;
+    }
 
     const double err = static_cast<double>(effect_errors_[idx]);
     const bool is_l0 = (effect_base_mask_[idx] != 0);
@@ -924,7 +932,7 @@ void SuperLIOReLoc::updateDynamicMap() {
 
   const double stamp = state.timestamp > 0.0 ? state.timestamp : data_wrapper_->now().seconds();
 
-  if (!frame_still_) {
+  if (collect_evidence) {
     Eigen::Matrix2d H_xy = Eigen::Matrix2d::Zero();
     for (const auto& [bkey, blk] : wall_blocks) {
       H_xy += blk.first;

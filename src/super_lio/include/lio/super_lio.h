@@ -81,6 +81,7 @@ protected:
   BASIC::V3 init_mean_gyro_ = BASIC::V3::Zero();
   BASIC::V3 init_mean_acce_ = BASIC::V3::Zero();
   std::vector<DynamicState> propagate_states_;
+  std::vector<BASIC::Quat> propagation_rotations_;
   BASIC::CloudPtr scan_undistort_full_;
   BASIC::VV3 scan_ray_origins_imu_;
   std::vector<uint8_t> scan_undistort_valid_;

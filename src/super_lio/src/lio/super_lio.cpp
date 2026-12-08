@@ -2,6 +2,7 @@
 #include "lio/super_lio.h"
 
 #include <sys/resource.h>
+#include <ctime>
 #include <unordered_map>
 #include <tbb/parallel_for.h>
 #include <tbb/blocked_range.h>
@@ -272,20 +273,39 @@ bool SuperLIO::map_init(){
 
 void SuperLIO::stateProcess(){
   frame_num_++;
-  if(g_time_eva){
-    time_record_.Evaluate([this](){Propagation_Undistort();}, "[Undistort]");
-    time_record_.Evaluate([this]() { DownSample(); }, "[DownSample]");
-    time_record_.Evaluate([this]() { Observe(); }, "[Observe]");
-    time_record_.Evaluate([this]() { UpdateMap(); }, "[UpdateMap]");
-  }else{
-    Propagation_Undistort();
-    DownSample();
-    Observe();
-    UpdateMap();
-  }
+  const bool diagnose = data_wrapper_->imuProbeGroup() != nullptr;
+  using Clock = std::chrono::steady_clock;
+  auto mark = [&] { return diagnose ? Clock::now() : Clock::time_point{}; };
+  timespec cpu_start{};
+  const bool measure_cpu = diagnose && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start) == 0;
+  const auto start = mark();
+  auto run = [&](auto operation, const char* label) {
+    auto call = [&] { (this->*operation)(); };
+    if (g_time_eva) time_record_.Evaluate(call, label);
+    else call();
+    return mark();
+  };
+  const auto deskew = run(&SuperLIO::Propagation_Undistort, "[Undistort]");
+  const auto sample = run(&SuperLIO::DownSample, "[DownSample]");
+  const auto observe = run(&SuperLIO::Observe, "[Observe]");
+  const auto map = run(&SuperLIO::UpdateMap, "[UpdateMap]");
   processLoopKeyframe();
+  const auto loop = mark();
   Output();
+  const auto output = mark();
   caceData();
+  const auto end = mark();
+  if (diagnose && end - start >= std::chrono::milliseconds(100)) {
+    auto ms = [](auto interval) { return std::chrono::duration<double, std::milli>(interval).count(); };
+    timespec cpu_end{};
+    const double cpu_ms = measure_cpu && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end) == 0
+        ? (cpu_end.tv_sec - cpu_start.tv_sec) * 1e3 + (cpu_end.tv_nsec - cpu_start.tv_nsec) / 1e6 : -1;
+    RCLCPP_WARN(data_wrapper_->get_logger(),
+        "[LocLatency] scan_end=%.6f tracking_ms=%.1f caller_cpu_ms=%.1f deskew_ms=%.1f "
+        "downsample_ms=%.1f observe_ms=%.1f update_map_ms=%.1f loop_ms=%.1f output_ms=%.1f cache_ms=%.1f",
+        measures_.lidar.end_time, ms(end-start), cpu_ms, ms(deskew-start), ms(sample-deskew),
+        ms(observe-sample), ms(map-observe), ms(loop-map), ms(output-loop), ms(end-output));
+  }
 }
 
 
@@ -577,7 +597,9 @@ void SuperLIO::Propagation_Undistort(){
   std::size_t ptsize = raw_pc->points.size();
   scan_undistort_full_->resize(ptsize);
   scan_ray_origins_imu_.resize(ptsize, TLI_t);
-  scan_undistort_valid_.assign(ptsize, 0);
+  scan_undistort_valid_.resize(ptsize);  // Each point writes its validity below.
+  propagation_rotations_.clear();
+  for (const auto& state : propagate_states_) propagation_rotations_.emplace_back(state.R);
 
   const bool has_bracket = propagate_states_.size() >= 2 &&
                            propagate_states_.back().time > propagate_states_.front().time + 1e-7;
@@ -587,7 +609,7 @@ void SuperLIO::Propagation_Undistort(){
   tbb::parallel_for(
   tbb::blocked_range<size_t>(0, ptsize),
   [&](const tbb::blocked_range<size_t>& r) {
-    M3 R_h, R_t; V3 p_h, v_h, acc_t;
+    V3 p_h, v_h, acc_t;
     for (size_t idx = r.begin(); idx < r.end(); ++idx) {  
       auto& pt_full = scan_undistort_full_->points[idx];
       const auto& pt = raw_pc->points[idx];
@@ -638,12 +660,11 @@ void SuperLIO::Propagation_Undistort(){
       double dt = match_iter_n->time - match_iter->time;
       double tau = std::clamp(query_time - match_iter->time, 0.0, std::max(0.0, dt));
       double s = (dt > 1e-7) ? std::clamp(tau / dt, 0.0, 1.0) : 0.0;
-      R_h = match_iter->R;
-      R_t = match_iter_n->R;
+      const auto head = match_iter - propagate_states_.begin();
       p_h = match_iter->p;
       v_h = match_iter->v;
       acc_t = match_iter_n->a;
-      M3 R_i = Quat(R_h).slerp(s, Quat(R_t)).toRotationMatrix();
+      M3 R_i = propagation_rotations_[head].slerp(s, propagation_rotations_[head + 1]).toRotationMatrix();
       V3 p_i = p_h + v_h * tau + 0.5 * acc_t * tau * tau;
       V3 t_ei = p_i - T_end_t;
       V3 raw(pt.x, pt.y, pt.z);
