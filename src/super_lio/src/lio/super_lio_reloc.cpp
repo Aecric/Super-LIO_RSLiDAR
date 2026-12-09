@@ -374,6 +374,10 @@ bool SuperLIOReLoc::verifyScan(const NavState& state, std::size_t matched) {
 bool SuperLIOReLoc::map_init(){
   if(map_loaded_) return true;
 
+  if (data_wrapper_->localization() && !map_updater_) {
+    map_updater_ = std::make_unique<DynamicMapUpdater>(
+        g_save_map_dir, g_map_name, data_wrapper_->relocOptions());
+  }
   std::string map_name = g_save_map_dir + "/" + g_map_name;
   if(pcl::io::loadPCDFile<PointType>(map_name, *point_map_) == -1){
     LOG(ERROR) << RED << " ---> Load map failed. File: " << map_name << RESET;
@@ -386,9 +390,7 @@ bool SuperLIOReLoc::map_init(){
 
   if (point_map_->empty()) return false;
 
-  if (data_wrapper_->localization()) {
-    map_updater_ = std::make_unique<DynamicMapUpdater>(
-        g_save_map_dir, g_map_name, data_wrapper_->relocOptions());
+  if (map_updater_) {
     auto effective_map = point_map_;
     if (map_updater_->restorePersistedSession(effective_map)) {
       point_map_ = std::move(effective_map);
@@ -872,7 +874,7 @@ void SuperLIOReLoc::updateVehicleLayer() {
 }
 
 void SuperLIOReLoc::updateDynamicMap() {
-  if (!map_updater_ || !data_wrapper_->relocOptions().map_update.enable) return;
+  if (!map_updater_ || !map_updater_->canPersistMap()) return;
   if (data_wrapper_->locState() != 2 || verify_left_ > 0) return;
 
   const auto state = kf_->GetSysState();

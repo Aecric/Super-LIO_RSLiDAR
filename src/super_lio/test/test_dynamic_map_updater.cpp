@@ -164,7 +164,26 @@ protected:
   }
 };
 
-// P2 #1: Cleanup of temporary files must never mask rename/copy failures.
+TEST_F(DynamicMapUpdaterTest, MapWriterLockBlocksCompetingResetAndReleasesOnShutdown) {
+  TempMapDir tmp;
+  const auto opts = makeFastTestOptions();
+  {
+    DynamicMapUpdater writer(tmp.path().string(), "global.pcd", opts);
+    DynamicMapUpdater reader(tmp.path().string(), "global.pcd", opts);
+    ASSERT_TRUE(writer.canPersistMap());
+    EXPECT_FALSE(reader.canPersistMap());
+    CloudPtr restored;
+    std::string yaml_path;
+    bool pgm_restored = false;
+    std::string message;
+    EXPECT_FALSE(reader.resetToOrigin(restored, yaml_path, pgm_restored, message));
+    EXPECT_EQ(message, "Map directory is not available for writing");
+  }
+  DynamicMapUpdater successor(tmp.path().string(), "global.pcd", opts);
+  EXPECT_TRUE(successor.canPersistMap());
+}
+
+// Cleanup of temporary files must never mask a failed rename.
 TEST_F(DynamicMapUpdaterTest, AtomicReplaceFailureIsNotMaskedByTempCleanup) {
   TempMapDir tmp;
   const CloudPtr base = makeRoomMap();
@@ -188,7 +207,7 @@ TEST_F(DynamicMapUpdaterTest, AtomicReplaceFailureIsNotMaskedByTempCleanup) {
   DynamicMapUpdater::CommitResult commit;
   ASSERT_TRUE(updater.flushSyncIfNeeded(false, &commit));
 
-  // Replace destination global.pcd with a directory so both rename and copy_file fail,
+  // Replace destination global.pcd with a directory so rename fails,
   // while removing the temporary file inside patch/ still succeeds.
   fs::remove(pcd_path);
   fs::create_directories(pcd_path);
@@ -227,7 +246,11 @@ TEST_F(DynamicMapUpdaterTest, CommitPublishesOnlyThePatchSelectedByTheLivePcd) {
   };
 
   add(1, V3(2.1, 0.1, 0.5));
+  const auto old_stage = tmp.path() / "patch/.global.pcd.tmp";
+  fs::create_directories(old_stage.parent_path());
+  std::ofstream(old_stage, std::ios::binary) << std::string(8192, '\0');
   ASSERT_TRUE(updater.flushSyncIfNeeded());
+  EXPECT_EQ(fs::file_size(old_stage), 8192u);
   const auto previous = tmp.path() / "previous.pcd";
   fs::copy_file(pcd, previous);
   add(3, V3(2.1, 1.1, 0.5));

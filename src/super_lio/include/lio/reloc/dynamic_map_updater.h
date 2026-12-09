@@ -92,6 +92,7 @@ public:
 
   DynamicMapUpdater(std::string map_dir, std::string map_name, const RelocOptions& options);
   ~DynamicMapUpdater();
+  bool canPersistMap() const { return writer_lock_fd_ >= 0; }
 
   DynamicMapUpdater(const DynamicMapUpdater&) = delete;
   DynamicMapUpdater& operator=(const DynamicMapUpdater&) = delete;
@@ -274,7 +275,7 @@ private:
   static CommitResult executeCommitJob(const CommitJob& job);
   static BASIC::CloudPtr synthesizePersistentMap(const CommitJob& job);
   static bool ensureOriginBackup(const std::string& map_dir, const std::string& map_name);
-  static bool writePcdAtomic(const std::string& map_dir, const std::string& target_path,
+  static bool writePcdAtomic(const std::string& target_path,
                              const BASIC::PointCloudType& cloud, const char* marker);
   static bool writePatchStateAtomic(const CommitJob& job, const std::string& path);
   bool loadPatchStateFile(const std::string& src, std::uint64_t expected_fp, std::size_t expected_pts);
@@ -289,6 +290,7 @@ private:
   std::string map_dir_;
   std::string map_name_;
   RelocOptions options_;
+  int writer_lock_fd_ = -1;
   float sub_resolution_ = 0.25f;
   float sub_inv_resolution_ = 4.0f;
 

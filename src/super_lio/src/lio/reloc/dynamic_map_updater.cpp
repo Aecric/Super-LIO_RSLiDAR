@@ -1,9 +1,11 @@
 #include "lio/reloc/dynamic_map_updater.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -11,6 +13,10 @@
 #include <limits>
 #include <queue>
 #include <sstream>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <glog/logging.h>
 #include <Eigen/Eigenvalues>
@@ -122,40 +128,91 @@ struct RayBucketHash {
   }
 };
 
-bool replaceFileAtomic(const fs::path& tmp, const fs::path& dst) {
-  std::error_code rename_ec;
-  fs::rename(tmp, dst, rename_ec);
-  if (!rename_ec) return true;
+class ScopedFd {
+public:
+  explicit ScopedFd(int fd) : fd_(fd) {}
+  ~ScopedFd() { if (fd_ >= 0) ::close(fd_); }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  int get() const { return fd_; }
 
-  std::error_code copy_ec;
-  fs::copy_file(tmp, dst, fs::copy_options::overwrite_existing, copy_ec);
-  std::error_code rm_ec;
-  fs::remove(tmp, rm_ec);
-  return !copy_ec;
+private:
+  int fd_;
+};
+
+int acquireMapWriterLock(const fs::path& map_dir) {
+  const auto lock_path = map_dir / ".super-lio-map.lock";
+  const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0666);
+  if (fd < 0) {
+    PLOG(WARNING) << " ---> [MapUpdate] cannot open map writer lock " << lock_path;
+    return -1;
+  }
+  if (::flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+  PLOG(WARNING) << " ---> [MapUpdate] cannot acquire map writer lock " << lock_path;
+  ::close(fd);
+  return -1;
 }
 
-bool copyFileAtomic(const fs::path& src, const fs::path& dst, const fs::path& tmp_dir) {
+bool syncPath(const fs::path& path, int flags = 0) {
+  const ScopedFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | flags));
+  if (fd.get() >= 0) {
+    int result;
+    do {
+      result = ::fsync(fd.get());
+    } while (result < 0 && errno == EINTR);
+    if (result == 0) return true;
+  }
+  PLOG(ERROR) << " ---> [MapUpdate] cannot sync " << path;
+  return false;
+}
+
+class TemporaryFile {
+public:
+  explicit TemporaryFile(const fs::path& target) {
+    auto name = (target.parent_path() / ("." + target.filename().string() + ".tmp.XXXXXX")).string();
+    const ScopedFd fd(::mkstemp(name.data()));
+    if (fd.get() >= 0) path = std::move(name);
+  }
+  ~TemporaryFile() {
+    if (path.empty()) return;
+    std::error_code ec;
+    fs::remove(path, ec);
+  }
+  TemporaryFile(const TemporaryFile&) = delete;
+  TemporaryFile& operator=(const TemporaryFile&) = delete;
+
+  fs::path path;
+};
+
+bool replaceFileAtomic(const fs::path& tmp, const fs::path& dst, bool* renamed = nullptr) {
+  if (!syncPath(tmp)) return false;
   std::error_code ec;
-  const bool src_exists = fs::exists(src, ec);
-  if (ec || !src_exists) return false;
-  fs::create_directories(tmp_dir, ec);
-  if (ec) return false;
-  const fs::path tmp = tmp_dir / ("." + dst.filename().string() + ".tmp");
-  fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
+  fs::rename(tmp, dst, ec);
   if (ec) {
-    std::error_code rm_ec;
-    fs::remove(tmp, rm_ec);
+    LOG(ERROR) << " ---> [MapUpdate] cannot rename " << tmp << " to " << dst << ": " << ec.message();
     return false;
   }
-  return replaceFileAtomic(tmp, dst);
+  if (renamed) *renamed = true;
+  const bool destination_synced = syncPath(dst.parent_path(), O_DIRECTORY);
+  if (tmp.parent_path() == dst.parent_path()) return destination_synced;
+  const bool source_synced = syncPath(tmp.parent_path(), O_DIRECTORY);
+  return destination_synced && source_synced;
+}
+
+bool copyFileAtomic(const fs::path& src, const fs::path& dst) {
+  std::error_code ec;
+  const TemporaryFile stage(dst);
+  if (stage.path.empty()) return false;
+  fs::copy_file(src, stage.path, fs::copy_options::overwrite_existing, ec);
+  return !ec && replaceFileAtomic(stage.path, dst);
 }
 
 bool writeSentinelFile(const fs::path& path) {
   std::ofstream ofs(path, std::ios::trunc);
   if (!ofs.is_open()) return false;
   ofs << "absent\n";
-  ofs.flush();
-  return ofs.good();
+  ofs.close();
+  return ofs.good() && syncPath(path);
 }
 
 void mergeFineSample(VV3& samples, const V3& pt) {
@@ -433,10 +490,12 @@ DynamicMapUpdater::DynamicMapUpdater(std::string map_dir, std::string map_name,
   sub_resolution_ = 0.5f * g_ivox_resolution;
   if (sub_resolution_ <= 1e-4f) sub_resolution_ = 0.25f;
   sub_inv_resolution_ = 1.0f / sub_resolution_;
+  if (options_.map_update.enable) writer_lock_fd_ = acquireMapWriterLock(map_dir_);
 }
 
 DynamicMapUpdater::~DynamicMapUpdater() {
   joinCommitThread();
+  if (writer_lock_fd_ >= 0) ::close(writer_lock_fd_);
 }
 
 void DynamicMapUpdater::joinCommitThread() {
@@ -1097,7 +1156,7 @@ bool DynamicMapUpdater::prunePostCarveOrphans(
 
 bool DynamicMapUpdater::processScan(const ScanUpdateInput& input, OctVoxMapType& ivox) {
   const auto& cfg = options_.map_update;
-  if (!cfg.enable || !base_map_ || base_map_->empty()) return false;
+  if (!cfg.enable || !canPersistMap() || !base_map_ || base_map_->empty()) return false;
 
   // Standstill or driverseat collection: do not accumulate keyframe evidence,
   // though maybeScheduleCommit() will still check if a background commit is due.
@@ -2048,7 +2107,7 @@ std::size_t DynamicMapUpdater::computeMaxClusterSize(
 
 void DynamicMapUpdater::maybeScheduleCommit(double now_sec, bool frame_still) {
   const auto& cfg = options_.map_update;
-  if (!cfg.enable || !base_map_ || base_map_->empty()) return;
+  if (!cfg.enable || !canPersistMap() || !base_map_ || base_map_->empty()) return;
   if (commit_running_.load()) return;
   {
     std::lock_guard<std::mutex> lock(result_mutex_);
@@ -2222,7 +2281,7 @@ bool DynamicMapUpdater::pollCommitResult(CommitResult& out) {
 bool DynamicMapUpdater::flushSyncIfNeeded(bool rebuild_reloc_targets, CommitResult* out_result,
                                           bool force_all_dirty) {
   const auto& cfg = options_.map_update;
-  if (!cfg.enable || !base_map_ || base_map_->empty()) return false;
+  if (!cfg.enable || !canPersistMap() || !base_map_ || base_map_->empty()) return false;
 
   // Finish any running background commit and consume its result rather than discarding it.
   joinCommitThread();
@@ -2413,7 +2472,7 @@ bool DynamicMapUpdater::ensureOriginBackup(const std::string& map_dir,
   const bool has_cur_pgm = fs::exists(cur_pgm, ec);
   if (ec) return false;
   if (has_cur_pgm) {
-    if (!copyFileAtomic(cur_pgm, orig_pgm, patch_dir)) {
+    if (!copyFileAtomic(cur_pgm, orig_pgm)) {
       LOG(ERROR) << " ---> [MapUpdate] failed to back up map.origin.pgm";
       return false;
     }
@@ -2434,7 +2493,7 @@ bool DynamicMapUpdater::ensureOriginBackup(const std::string& map_dir,
   const bool has_cur_yaml = fs::exists(cur_yaml, ec);
   if (ec) return false;
   if (has_cur_yaml) {
-    if (!copyFileAtomic(cur_yaml, orig_yaml, patch_dir)) {
+    if (!copyFileAtomic(cur_yaml, orig_yaml)) {
       LOG(ERROR) << " ---> [MapUpdate] failed to back up map.origin.yaml";
       return false;
     }
@@ -2449,7 +2508,7 @@ bool DynamicMapUpdater::ensureOriginBackup(const std::string& map_dir,
     }
   }
 
-  if (!copyFileAtomic(cur_pcd, orig_pcd, patch_dir)) {
+  if (!copyFileAtomic(cur_pcd, orig_pcd)) {
     LOG(ERROR) << " ---> [MapUpdate] failed to back up origin PCD to " << orig_pcd.string();
     return false;
   }
@@ -2457,23 +2516,13 @@ bool DynamicMapUpdater::ensureOriginBackup(const std::string& map_dir,
   return true;
 }
 
-bool DynamicMapUpdater::writePcdAtomic(const std::string& map_dir,
-                                       const std::string& target_path,
+bool DynamicMapUpdater::writePcdAtomic(const std::string& target_path,
                                        const PointCloudType& cloud, const char* marker) {
-  const fs::path patch_dir = patchDirPath(map_dir);
-  std::error_code ec;
-  fs::create_directories(patch_dir, ec);
-  if (ec) return false;
-
-  const fs::path tmp_pcd = patch_dir / ".global.pcd.tmp";
-  if (pcl::io::savePCDFileBinary(tmp_pcd.string(), cloud) != 0) {
-    std::error_code rm_ec;
-    fs::remove(tmp_pcd, rm_ec);
-    return false;
-  }
+  const TemporaryFile stage(target_path);
+  if (stage.path.empty() || pcl::io::savePCDFileBinary(stage.path.string(), cloud) != 0) return false;
   // PCL writes a descriptive comment on line one. Preserve its byte length
   // so the binary DATA payload retains its offset.
-  std::fstream file(tmp_pcd, std::ios::in | std::ios::out | std::ios::binary);
+  std::fstream file(stage.path, std::ios::in | std::ios::out | std::ios::binary);
   std::string first_line;
   if (!std::getline(file, first_line) || first_line.empty() || first_line[0] != '#' ||
       first_line.size() < std::strlen(marker)) return false;
@@ -2483,8 +2532,23 @@ bool DynamicMapUpdater::writePcdAtomic(const std::string& map_dir,
   file.write(comment.data(), comment.size());
   file.close();
   if (!file) return false;
-  fs::rename(tmp_pcd, target_path, ec);
-  return !ec;
+  PointCloudType written;
+  if (pcl::io::loadPCDFile<PointType>(stage.path.string(), written) != 0 ||
+      written.size() != cloud.size()) return false;
+  bool has_geometry = false;
+  for (std::size_t i = 0; i < written.size(); ++i) {
+    const auto& point = written[i];
+    const auto& expected = cloud[i];
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z) ||
+        point.x != expected.x || point.y != expected.y || point.z != expected.z ||
+        std::memcmp(&point.intensity, &expected.intensity, sizeof(float)) != 0) return false;
+    has_geometry |= point.x != 0 || point.y != 0 || point.z != 0;
+  }
+  std::error_code ec;
+  const auto permissions = fs::status(target_path, ec).permissions();
+  if (ec) return false;
+  fs::permissions(stage.path, permissions & fs::perms::all, ec);
+  return has_geometry && !ec && replaceFileAtomic(stage.path, target_path);
 }
 
 bool DynamicMapUpdater::writePatchStateAtomic(const CommitJob& job, const std::string& path) {
@@ -2494,7 +2558,8 @@ bool DynamicMapUpdater::writePatchStateAtomic(const CommitJob& job, const std::s
   if (ec) return false;
 
   const fs::path dst(path);
-  const fs::path tmp = patch_dir / ("." + dst.filename().string() + ".tmp");
+  const TemporaryFile stage(dst);
+  if (stage.path.empty()) return false;
 
   std::vector<std::uint8_t> buf;
   buf.reserve(64 + job.removed_subvoxels.size() * 12 + job.removed_l0_fine_keys.size() * 24 +
@@ -2554,18 +2619,17 @@ bool DynamicMapUpdater::writePatchStateAtomic(const CommitJob& job, const std::s
   append_u64(crc);
 
   {
-    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(stage.path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
     ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     ofs.close();
-    if (!ofs.good()) {
-      std::error_code rm_ec;
-      fs::remove(tmp, rm_ec);
-      return false;
-    }
+    if (!ofs.good()) return false;
   }
-  fs::rename(tmp, dst, ec);
-  return !ec;
+  const auto permissions = fs::status(fs::path(job.map_dir) / job.map_name, ec).permissions();
+  if (ec) return false;
+  fs::permissions(stage.path, permissions & fs::perms::all, ec);
+  if (ec) return false;
+  return replaceFileAtomic(stage.path, dst);
 }
 
 bool DynamicMapUpdater::loadPatchStateFile(const std::string& src, std::uint64_t expected_fp, std::size_t expected_pts) {
@@ -3083,6 +3147,8 @@ DynamicMapUpdater::CommitResult DynamicMapUpdater::executeCommitJob(const Commit
       return res;
     }
 
+    // Persist the live slot and patch directory before reusing the other slot.
+    if (!syncPath(job.map_dir, O_DIRECTORY)) return res;
     const std::string target_pcd = (fs::path(job.map_dir) / job.map_name).string();
     PatchSlot current;
     if (!readPatchSlot(target_pcd, current)) return res;
@@ -3092,7 +3158,7 @@ DynamicMapUpdater::CommitResult DynamicMapUpdater::executeCommitJob(const Commit
       LOG(ERROR) << " ---> [MapUpdate] failed to stage patch: " << patch;
       return res;
     }
-    if (!writePcdAtomic(job.map_dir, target_pcd, *res.updated_map,
+    if (!writePcdAtomic(target_pcd, *res.updated_map,
                         next == PatchSlot::a ? kSlotA : kSlotB)) {
       LOG(ERROR) << " ---> [MapUpdate] failed to atomically write updated PCD: " << target_pcd;
       return res;
@@ -3119,6 +3185,11 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
                                       bool& pgm_restored, std::string& message) {
   pgm_restored = false;
   out_yaml_path.clear();
+  const ScopedFd reset_lock(options_.map_update.enable ? -1 : acquireMapWriterLock(map_dir_));
+  if (!canPersistMap() && reset_lock.get() < 0) {
+    message = "Map directory is not available for writing";
+    return false;
+  }
 
   // Wait for any in-flight background commit to finish touching disk, but do NOT discard
   // `pending_result_` or advance `generation_` until disk restoration succeeds.
@@ -3200,17 +3271,21 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
       return false;
     }
 
-    const fs::path stage_pcd = patch_dir / ".restore.pcd.tmp";
+    const TemporaryFile stage_pcd(target_pcd);
+    const TemporaryFile rb_pcd(target_pcd);
+    if (stage_pcd.path.empty() || rb_pcd.path.empty()) {
+      message = "Failed to create temporary PCD files in " + target_pcd.parent_path().string();
+      return false;
+    }
     const fs::path stage_pgm = patch_dir / ".restore.pgm.tmp";
     const fs::path stage_yaml = patch_dir / ".restore.yaml.tmp";
-    const fs::path rb_pcd = patch_dir / ".rollback.pcd.tmp";
     const fs::path rb_pgm = patch_dir / ".rollback.pgm.tmp";
     const fs::path rb_yaml = patch_dir / ".rollback.yaml.tmp";
     const fs::path rb_patch = patch_dir / ".rollback.patch.tmp";
 
     auto cleanup_temps = [&]() {
       std::error_code rm_ec;
-      for (const auto& p : {stage_pcd, stage_pgm, stage_yaml, rb_pcd, rb_pgm, rb_yaml, rb_patch}) {
+      for (const auto& p : {stage_pgm, stage_yaml, rb_pgm, rb_yaml, rb_patch}) {
         fs::remove(p, rm_ec);
       }
     };
@@ -3226,11 +3301,11 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
       return true;
     };
 
-    if (!stage_copy(orig_pcd, stage_pcd, "origin PCD")) return false;
+    if (!stage_copy(orig_pcd, stage_pcd.path, "origin PCD")) return false;
     if (has_orig_pgm && !stage_copy(orig_pgm, stage_pgm, "origin PGM")) return false;
     if (has_orig_yaml && !stage_copy(orig_yaml, stage_yaml, "origin YAML")) return false;
 
-    if (has_target_pcd && !stage_copy(target_pcd, rb_pcd, "rollback PCD")) return false;
+    if (has_target_pcd && !stage_copy(target_pcd, rb_pcd.path, "rollback PCD")) return false;
     if ((has_orig_pgm || has_absent_pgm) && has_target_pgm &&
         !stage_copy(target_pgm, rb_pgm, "rollback PGM")) {
       return false;
@@ -3247,12 +3322,20 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
     bool pcd_modified = false;
     bool pgm_modified = false;
     bool pgm_removed = false;
+    bool yaml_modified = false;
     bool patch_removed = false;
 
     auto rollback_live = [&]() {
       std::error_code rb_ec;
       if (patch_removed && has_target_patch) {
         replaceFileAtomic(rb_patch, target_patch);
+      }
+      if (yaml_modified) {
+        if (has_target_yaml) {
+          replaceFileAtomic(rb_yaml, target_yaml);
+        } else {
+          fs::remove(target_yaml, rb_ec);
+        }
       }
       if (pgm_modified) {
         if (has_target_pgm) {
@@ -3263,7 +3346,7 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
       }
       if (pcd_modified) {
         if (has_target_pcd) {
-          if (!replaceFileAtomic(rb_pcd, target_pcd)) {
+          if (!replaceFileAtomic(rb_pcd.path, target_pcd)) {
             // Live PCD could not be rolled back; mark L1 state uncommitted so next flush repairs it.
             committed_added_voxels_.clear();
             committed_removed_keys_.clear();
@@ -3277,20 +3360,18 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
       cleanup_temps();
     };
 
-    if (!replaceFileAtomic(stage_pcd, target_pcd)) {
+    if (!replaceFileAtomic(stage_pcd.path, target_pcd, &pcd_modified)) {
       message = "Failed to copy origin PCD backup back to " + target_pcd.string();
-      cleanup_temps();
+      rollback_live();
       return false;
     }
-    pcd_modified = true;
 
     if (has_orig_pgm) {
-      if (!replaceFileAtomic(stage_pgm, target_pgm)) {
+      if (!replaceFileAtomic(stage_pgm, target_pgm, &pgm_modified)) {
         message = "Failed to copy origin PGM backup back to " + target_pgm.string();
         rollback_live();
         return false;
       }
-      pgm_modified = true;
       pgm_restored = true;
     } else if (has_absent_pgm && has_target_pgm) {
       std::error_code rm_ec;
@@ -3305,7 +3386,7 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
     }
 
     if (has_orig_yaml) {
-      if (!replaceFileAtomic(stage_yaml, target_yaml)) {
+      if (!replaceFileAtomic(stage_yaml, target_yaml, &yaml_modified)) {
         message = "Failed to copy origin YAML backup back to " + target_yaml.string();
         pgm_restored = false;
         rollback_live();
@@ -3321,6 +3402,7 @@ bool DynamicMapUpdater::resetToOrigin(CloudPtr& restored_map, std::string& out_y
         rollback_live();
         return false;
       }
+      yaml_modified = true;
     }
 
     if (has_target_patch) {
