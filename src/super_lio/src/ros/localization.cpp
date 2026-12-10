@@ -216,6 +216,15 @@ void ROSWrapper::setupLocalization() {
       g_voxel_fliter_size <= 0 || g_kf_max_iterations < 1 ||
       imu_timeout_ <= 0 || lidar_timeout_ <= 0 || still_dropout_max_ < 0)
     throw std::runtime_error("Invalid localization sensor/filter/watchdog parameters");
+  if (declare_parameter<bool>("runtime.publish_imu_prediction", true)) {
+    prediction_max_horizon_ = declare_parameter<double>(
+        "runtime.imu_prediction_max_horizon_sec", prediction_max_horizon_);
+    if (!std::isfinite(prediction_max_horizon_) || prediction_max_horizon_ <= 0 ||
+        prediction_max_horizon_ > ImuPosePrediction::kHistorySeconds)
+      throw std::runtime_error("runtime.imu_prediction_max_horizon_sec must be in (0, 1]");
+    prediction_pub_ = create_publisher<nav_msgs::msg::Odometry>(
+        "hikari_loc/imu_prediction", rclcpp::SensorDataQoS().keep_last(1));
+  }
   loc_state_pub_ = create_publisher<std_msgs::msg::Int32>("hikari_loc/loc_state", 10);
   ndt_status_pub_ = create_publisher<std_msgs::msg::Int32>("hikari_loc/ndt_status", 10);
   loc_status_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("hikari_loc/status", 10);
@@ -440,6 +449,106 @@ bool ROSWrapper::takeVehicleUpdate(VV3& points, scalar& yaw) {
   return true;
 }
 
+void ROSWrapper::reportLidarTiming(double pose_stamp) {
+  if (!synchronized_lidar_timing_) return;
+  const auto timing = std::exchange(synchronized_lidar_timing_, std::nullopt).value();
+  const auto output = LidarData::Timing::Clock::now();
+  const auto millis = [](auto elapsed) {
+    return std::chrono::duration<double, std::milli>(elapsed).count();
+  };
+  const double output_interval_ms = last_timed_scan_end_ >= 0
+      ? millis(output - last_timed_lidar_output_) : -1.0;
+  const double scan_interval_ms = last_timed_scan_end_ >= 0
+      ? (synchronized_scan_end_ - last_timed_scan_end_) * 1000.0 : -1.0;
+  last_timed_lidar_output_ = output;
+  last_timed_scan_end_ = synchronized_scan_end_;
+
+  const double pose_age_ms = (now().seconds() - pose_stamp) * 1000.0;
+  const double callback_age_ms = (timing.callback_ros_time - synchronized_scan_end_) * 1000.0;
+  const double queue_ms = millis(timing.synchronized - timing.enqueued);
+  const bool delayed = pose_age_ms >= 200 || output_interval_ms >= 180 ||
+                       callback_age_ms >= 150 || queue_ms >= 100;
+  if (output - last_lidar_timing_log_ <
+      (delayed ? std::chrono::milliseconds(250) : std::chrono::milliseconds(10000))) return;
+  last_lidar_timing_log_ = output;
+
+  // DDS write time uses the publisher's system clock, while steady durations
+  // below measure only work and waiting inside this process.
+  const double dds_to_callback_ms = timing.dds_write_ns > 0
+      ? (timing.callback_system_ns - timing.dds_write_ns) / 1e6 : -1.0;
+  RCLCPP_INFO(get_logger(),
+      "[LidarTiming] scan_end=%.6f dds_write_ns=%lld callback_ros=%.6f dds_to_callback_ms=%.1f "
+      "callback_age_ms=%.1f preprocess_ms=%.1f queue_ms=%.1f sync_to_output_ms=%.1f "
+      "imu_at_enqueue=%.6f imu_at_sync=%.6f queue_at_sync=%zu "
+      "pose_stamp=%.6f pose_age_ms=%.1f scan_interval_ms=%.1f output_interval_ms=%.1f",
+      synchronized_scan_end_, static_cast<long long>(timing.dds_write_ns), timing.callback_ros_time,
+      dds_to_callback_ms, callback_age_ms, millis(timing.enqueued - timing.callback),
+      queue_ms, millis(output - timing.synchronized), timing.imu_at_enqueue, timing.imu_at_sync,
+      timing.queue_at_sync, pose_stamp, pose_age_ms, scan_interval_ms, output_interval_ms);
+}
+
+void ROSWrapper::publishImuPrediction(bool corrected) {
+  if (!prediction_pub_ || loc_state_ != 2) return;
+  if (corrected) {
+    imu_prediction_.anchor(eskf_->GetSysState(), eskf_->GetImuScale(), eskf_->GetGravity(),
+                           prediction_max_horizon_);
+  }
+  const auto& estimate = imu_prediction_.estimate();
+  if (!estimate || estimate->timestamp <= imu_prediction_.anchorTime()) {
+    if (corrected) {
+      RCLCPP_INFO_THROTTLE(get_logger(), diagnostic_clock_, 1000,
+          "[ImuPrediction] result=unavailable anchor=%.6f latest_imu=%.6f",
+          imu_prediction_.anchorTime(), last_timestamp_imu_);
+    }
+    return;
+  }
+
+  const double age = now().seconds() - estimate->timestamp;
+  if (age > 0.1 || age < -0.05) {
+    RCLCPP_WARN_THROTTLE(get_logger(), diagnostic_clock_, 250,
+        "[ImuPrediction] result=stale_imu age_ms=%.1f", age * 1000.0);
+    return;
+  }
+
+  const bool can_publish =
+      last_prediction_stamp_ < 0 || estimate->timestamp - last_prediction_stamp_ >= 0.02;
+  if (!corrected && !can_publish) return;
+  const SE3 map_base = estimate->GetSE3() * g_lidar_imu * lidar_base_;
+  if (corrected) {
+    const SE3 corrected_base = eskf_->GetNavState().GetSE3() * g_lidar_imu * lidar_base_;
+    const auto offset = map_base.t_ - corrected_base.t_;
+    const auto angle = Quat(map_base.R_).angularDistance(Quat(corrected_base.R_));
+    RCLCPP_INFO_THROTTLE(get_logger(), diagnostic_clock_, 250,
+        "[ImuPrediction] anchor=%.6f predicted_stamp=%.6f corrected_age_ms=%.1f "
+        "predicted_age_ms=%.1f horizon_ms=%.1f dx_m=%.4f dy_m=%.4f dz_m=%.4f angle_deg=%.3f",
+        imu_prediction_.anchorTime(), estimate->timestamp,
+        (age + estimate->timestamp - imu_prediction_.anchorTime()) * 1000.0,
+        age * 1000.0, (estimate->timestamp - imu_prediction_.anchorTime()) * 1000.0,
+        offset.x(), offset.y(), offset.z(), angle * 180.0 / M_PI);
+  }
+
+  // Use real IMU timestamps, capped at 50 Hz on the diagnostic odometry topic.
+  if (!can_publish) return;
+  nav_msgs::msg::Odometry msg;
+  msg.header.stamp = rclcpp::Time(static_cast<int64_t>(estimate->timestamp * 1e9));
+  msg.header.frame_id = map_frame_;
+  msg.child_frame_id = base_frame_;
+  const Quat rotation(map_base.R_);
+  msg.pose.pose.position.x = map_base.t_.x();
+  msg.pose.pose.position.y = map_base.t_.y();
+  msg.pose.pose.position.z = map_base.t_.z();
+  msg.pose.pose.orientation.x = rotation.x();
+  msg.pose.pose.orientation.y = rotation.y();
+  msg.pose.pose.orientation.z = rotation.z();
+  msg.pose.pose.orientation.w = rotation.w();
+  for (const auto index : {0, 7, 14, 21, 28, 35}) {
+    msg.pose.covariance[index] = 1e6;  // Diagnostic only; covariance is not propagated.
+    msg.twist.covariance[index] = 1e6;
+  }
+  prediction_pub_->publish(msg);
+  last_prediction_stamp_ = estimate->timestamp;
+}
+
 void ROSWrapper::publishLocalization(const NavState& state) {
   const builtin_interfaces::msg::Time stamp = rclcpp::Time(static_cast<int64_t>(state.timestamp * 1e9));
   if (cb_probe_) {
@@ -483,7 +592,11 @@ void ROSWrapper::publishLocalization(const NavState& state) {
     fps_ = 1.0 / (state.timestamp - last_output_stamp_);
   last_output_stamp_ = state.timestamp;
   output_since_degraded_ = true;
-  if (!publish_tf_) return;
+  if (!publish_tf_) {
+    reportLidarTiming(state.timestamp);
+    publishImuPrediction(true);
+    return;
+  }
   auto send = [&](const std::string& parent, const std::string& child, const SE3& pose) {
     geometry_msgs::msg::TransformStamped tf;
     tf.header.stamp = stamp;
@@ -500,10 +613,12 @@ void ROSWrapper::publishLocalization(const NavState& state) {
     tf_broadcaster_->sendTransform(tf);
   };
   send(map_frame_, base_frame_, map_lidar * lidar_base_);
+  reportLidarTiming(state.timestamp);
   // Preserve lidar yaw while removing roll/pitch in the gravity-aligned map.
   const scalar yaw = std::atan2(map_lidar.R_(1, 0), map_lidar.R_(0, 0));
   const M3 map_level = Eigen::AngleAxis<scalar>(yaw, V3::UnitZ()).toRotationMatrix();
   send(loc_lidar_frame_, level_frame_, SE3(M3(map_lidar.R_.transpose() * map_level), V3::Zero()));
+  publishImuPrediction(true);
 }
 
 void ROSWrapper::publishLocStatus() {

@@ -17,7 +17,7 @@ from ament_index_python.packages import get_package_prefix, get_package_share_di
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from livox_ros_driver2.msg import CustomMsg, CustomPoint
 from nav_msgs.msg import Odometry, Path as RosPath
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Imu, PointCloud2
 from std_msgs.msg import Int32, Float32MultiArray
 from std_srvs.srv import SetBool, Trigger
@@ -89,8 +89,11 @@ class LocalizationSmoke(unittest.TestCase):
             rclpy.init()
             node = rclpy.create_node('localization_smoke')
             odoms, paths, transforms, states, maps, rich = [], [], [], [], [], []
+            predictions = []
             subscriptions = [
                 node.create_subscription(Odometry, '/hikari_loc/odom', odoms.append, 10),
+                node.create_subscription(Odometry, '/hikari_loc/imu_prediction', predictions.append,
+                                         qos_profile_sensor_data),
                 node.create_subscription(RosPath, '/hikari_loc/path', paths.append, 10),
                 node.create_subscription(TFMessage, '/tf', lambda msg: transforms.extend(msg.transforms), 100),
                 node.create_subscription(Int32, '/hikari_loc/loc_state', lambda msg: states.append(msg.data), 10),
@@ -144,9 +147,22 @@ class LocalizationSmoke(unittest.TestCase):
                 self.assertEqual(maps[-1].header.frame_id, 'map')
                 spin_for(.5, feed=True)
                 self.assertFalse(odoms, 'must wait for initialpose')
+                self.assertFalse(predictions, 'prediction must wait for a validated pose')
                 initial()
                 spin_for(6, feed=True)
                 self.assertTrue(odoms, 'registration should succeed')
+                self.assertGreater(len(predictions), 1)
+                predicted = predictions[-1]
+                self.assertEqual((predicted.header.frame_id, predicted.child_frame_id), ('map', 'base_link'))
+                self.assertAlmostEqual(predicted.pose.pose.position.x, 2. - .4*c, delta=.15)
+                self.assertAlmostEqual(predicted.pose.pose.position.y, -1. - .4*s, delta=.15)
+                stamps = [(p.header.stamp.sec, p.header.stamp.nanosec) for p in predictions]
+                self.assertTrue(all(a < b for a, b in zip(stamps, stamps[1:])))
+                log.flush()
+                log.seek(0)
+                diagnostic = log.read()
+                self.assertIn('[LidarTiming]', diagnostic)
+                self.assertIn('[ImuPrediction] anchor=', diagnostic)
                 odom = odoms[-1]
                 self.assertEqual((odom.header.frame_id, odom.child_frame_id), ('map', 'livox_frame'))
                 self.assertAlmostEqual(odom.pose.pose.position.x, 2., delta=.15)

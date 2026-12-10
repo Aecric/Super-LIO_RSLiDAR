@@ -381,7 +381,9 @@ void ROSWrapper::createSensorSubscriptions(){
         this->create_subscription<livox_ros_driver2::msg::CustomMsg>(
             g_lidar_topic,
             lidar_qos,
-            std::bind(&ROSWrapper::livoxHandler, this, std::placeholders::_1),
+            [this](livox_ros_driver2::msg::CustomMsg::SharedPtr msg, const rclcpp::MessageInfo& info) {
+              livoxHandler(msg, info);
+            },
             sub_opt);
   } else {
     sub_lidar_std_ =
@@ -549,6 +551,11 @@ void ROSWrapper::imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg){
   imu_buffer_.push_back(data);
   last_timestamp_imu_ = data.secs;
 
+  if (prediction_pub_) {
+    imu_prediction_.addImu(data);
+    publishImuPrediction(false);
+  }
+
   DynamicState imu_state, robo_state;
   if(eskf_->Predict(data, imu_state, robo_state)){
     if (localization_) return;
@@ -600,12 +607,22 @@ void ROSWrapper::imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg){
 }
 
 
-void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg){
+void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg,
+                              const rclcpp::MessageInfo& info) {
+  LidarData lidar_data;
+  const double callback_time = now().seconds();
+  if (cb_probe_) {
+    auto& timing = lidar_data.timing.emplace();
+    timing.callback = LidarData::Timing::Clock::now();
+    timing.callback_ros_time = callback_time;
+    timing.callback_system_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    timing.dds_write_ns = info.get_rmw_message_info().source_timestamp;
+  }
   const std::size_t ptsize = std::min<std::size_t>(msg->point_num, msg->points.size());
   if(ptsize < 10) return;
   if(!msg->header.frame_id.empty()) lidar_frame_id_ = msg->header.frame_id;
-  last_lidar_received_ = now().seconds();
-  LidarData lidar_data;
+  last_lidar_received_ = callback_time;
   const std::size_t step = static_cast<std::size_t>(std::max(1, g_filter_rate));
   lidar_data.pc.reset(new pcl::PointCloud<LI2Sup::PointXTZIT>());
   lidar_data.pc->reserve(ptsize / step + 1);
@@ -633,7 +650,11 @@ void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr
   if (lidar_data.pc->empty()) return;
   lidar_data.start_time = stampToSec(msg->header.stamp);
   lidar_data.end_time   = lidar_data.start_time + max_offset_time;
-  lidar_buffer_.push_back(lidar_data);
+  if (lidar_data.timing) {
+    lidar_data.timing->enqueued = LidarData::Timing::Clock::now();
+    lidar_data.timing->imu_at_enqueue = last_timestamp_imu_;
+  }
+  lidar_buffer_.push_back(std::move(lidar_data));
 }
 
 /**
@@ -852,6 +873,13 @@ bool ROSWrapper::sync_measure(MeasureGroup& meas){
     imu_buffer_.pop_front();
   }
 
+  synchronized_lidar_timing_ = meas.lidar.timing;
+  if (synchronized_lidar_timing_) {
+    synchronized_scan_end_ = meas.lidar.end_time;
+    synchronized_lidar_timing_->synchronized = LidarData::Timing::Clock::now();
+    synchronized_lidar_timing_->imu_at_sync = last_timestamp_imu_;
+    synchronized_lidar_timing_->queue_at_sync = lidar_buffer_.size() - 1;
+  }
   last_timestamp_lidar_ = meas.lidar.end_time;
   lidar_buffer_.pop_front();
   lidar_pushed_ = false;
