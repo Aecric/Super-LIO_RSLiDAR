@@ -164,6 +164,34 @@ protected:
   }
 };
 
+TEST(OctVoxMapSnapshot, RetainsOriginalVoxelsAcrossWorkerMutations) {
+  DynamicMapUpdater::OctVoxMapType index({0.5f, 100});
+  const V3 base(0.1f, 0.1f, 0.1f);
+  const V3 added(0.4f, 0.1f, 0.1f);
+  const auto base_key = index.toFineKey(base);
+  const auto added_key = index.toFineKey(added);
+  ASSERT_TRUE(index.upsertSubVoxel(base_key, base, true));
+
+  auto working = index.cloneVoxels();
+  auto old_snapshot = working->cloneVoxels();
+  ASSERT_TRUE(working->eraseSubVoxel(base_key));
+  ASSERT_TRUE(working->upsertSubVoxel(added_key, added));
+
+  V3 point;
+  bool is_base = false;
+  ASSERT_TRUE(old_snapshot->getSubVoxel(base_key, point, &is_base));
+  EXPECT_TRUE(is_base);
+  EXPECT_TRUE(point.isApprox(base));
+  EXPECT_FALSE(old_snapshot->getSubVoxel(added_key, point));
+
+  auto new_snapshot = working->cloneVoxels();
+  working.reset();
+  EXPECT_FALSE(new_snapshot->getSubVoxel(base_key, point));
+  ASSERT_TRUE(new_snapshot->getSubVoxel(added_key, point, &is_base));
+  EXPECT_FALSE(is_base);
+  EXPECT_TRUE(point.isApprox(added));
+}
+
 TEST_F(DynamicMapUpdaterTest, MapWriterLockBlocksCompetingResetAndReleasesOnShutdown) {
   TempMapDir tmp;
   const auto opts = makeFastTestOptions();

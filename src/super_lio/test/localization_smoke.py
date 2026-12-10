@@ -536,6 +536,13 @@ class LocalizationSmoke(unittest.TestCase):
                 '-p', 'map_update.kf_rot_thresh_deg:=0.0',
                 '-p', 'map_update.confirm_hits:=2',
                 '-p', 'map_update.confirm_min_age_sec:=0.1',
+                # The short synthetic fixture verifies the patch/commit/reset path.
+                '-p', 'map_update.quarantine_sec:=0.0',
+                '-p', 'map_update.require_neighbor_support:=false',
+                '-p', 'map_update.min_wall_eig:=0.0',
+                '-p', 'map_update.min_base_wall_matched:=0',
+                '-p', 'map_update.min_wall_anisotropy:=0.0',
+
                 '-p', 'map_update.min_changed_voxels:=2',
                 '-p', 'map_update.min_cluster_voxels:=2',
                 '-p', 'map_update.commit_cooldown_sec:=0.2',

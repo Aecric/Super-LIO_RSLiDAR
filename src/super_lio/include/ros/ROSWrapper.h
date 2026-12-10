@@ -72,6 +72,7 @@ public:
   ~ROSWrapper(){};
   using Ptr = std::shared_ptr<ROSWrapper>;
   bool sync_measure(MeasureGroup&);
+  bool trimAlignmentBacklog();
 
   void setESKF(ESKF::Ptr& eskf) { eskf_ = eskf;}
 
@@ -102,6 +103,7 @@ public:
   /// Commanded velocity (still.cmd_vel_topic): idle = zero for cmd_hold_sec.
   enum class CmdState { kIdle, kMoving, kUnknown };
   CmdState cmdState() const;
+  double lastMotionCommandTime() const { return last_cmd_motion_; }
   /// Vehicle cloud change for the fixed map (vehicle.*): true once per newly
   /// accepted cloud (points filled) and once when it expires (points empty).
   bool takeVehicleUpdate(BASIC::VV3& points, BASIC::scalar& yaw);

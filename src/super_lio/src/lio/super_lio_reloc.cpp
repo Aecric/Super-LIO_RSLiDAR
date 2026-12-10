@@ -13,7 +13,9 @@
 #include <pcl/filters/voxel_grid.h>
 
 #include <chrono>
+#include <iomanip>
 #include <limits>
+#include <optional>
 
 
 using namespace BASIC;
@@ -71,6 +73,12 @@ inline bool compute_error(
 
 
 SuperLIOReLoc::~SuperLIOReLoc() {
+  if (alignment_.valid()) alignment_.wait();
+  if (map_job_.valid()) map_job_.wait();
+  if (map_worker_.joinable()) {
+    map_worker_.request_stop();
+    map_worker_.join();
+  }
   if (map_updater_) {
     map_updater_->flushSyncIfNeeded(/*rebuild_reloc_targets=*/false, nullptr,
                                     /*force_all_dirty=*/true);
@@ -140,6 +148,8 @@ void SuperLIOReLoc::init(){
               << RESET;
     data_wrapper_->setResetMapHandler([this](std::string& msg) { return resetMapToOrigin(msg); });
     data_wrapper_->setStandbyHandler([this]() {
+      alignment_valid_ = false;
+      finishMapUpdate(true);
       if (!map_updater_) return;
       DynamicMapUpdater::CommitResult commit;
       if (map_updater_->flushSyncIfNeeded(/*rebuild_reloc_targets=*/true, &commit)) {
@@ -157,6 +167,8 @@ void SuperLIOReLoc::init(){
 
 
 void SuperLIOReLoc::Reset() {
+  alignment_valid_ = false;
+  finishMapUpdate(true);
   auto fixed_map = point_map_;
   auto fixed_index = ivox_;
   point_map_.reset(new PointCloudType());
@@ -189,33 +201,37 @@ bool SuperLIOReLoc::coldStartArmed() const {
 
 void SuperLIOReLoc::process() {
   if (data_wrapper_->localization() && map_loaded_) {
-    if (map_updater_) {
+    finishMapUpdate(false);
+    if (map_updater_ && !map_job_.valid()) {
       DynamicMapUpdater::CommitResult commit;
-      if (map_updater_->pollCommitResult(commit)) {
-        applyCommitResult(std::move(commit));
-      }
+      if (map_updater_->pollCommitResult(commit)) applyCommitResult(std::move(commit));
     }
     VV3 vehicle;
     scalar yaw = 0;
-    if (data_wrapper_->takeVehicleUpdate(vehicle, yaw)) {
+    if (!map_job_.valid() && data_wrapper_->takeVehicleUpdate(vehicle, yaw)) {
       if (vehicle.empty())
         LOG(INFO) << YELLOW << " ---> [Vehicle] cloud expired, removed from the map" << RESET;
+      alignment_valid_ = false;
       setVehicle(std::move(vehicle), yaw);
     }
-    if (data_wrapper_->takeVehicleLayerClear() && !layer_cloud_.empty()) {
+    if (!map_job_.valid() && data_wrapper_->takeVehicleLayerClear() && !layer_cloud_.empty()) {
       LOG(INFO) << YELLOW << " ---> [Vehicle] map update: " << layer_cloud_.size() << " cells dropped" << RESET;
+      alignment_valid_ = false;
       rebuildFixedIndex(vehicle_points_);
       layer_cloud_.clear();
       data_wrapper_->pubVehicleLayer(layer_cloud_);
     }
   }
   if (data_wrapper_->localization() && data_wrapper_->is_active()) {
-    if (flg_get_init_guess_ && kf_->init_) Reset();
-    // Once tracking is lost, require a validated new initial pose.
-    if (data_wrapper_->locState() == 4 && kf_->init_) Reset();
-    // A pose that failed its verification window is discarded the same way.
-    if (verify_failed_) Reset();
+    const bool reset_tracking = verify_failed_ ||
+        (kf_->init_ && (flg_get_init_guess_ || data_wrapper_->locState() == 4));
+    if (reset_tracking) {
+      // Keep taking sensor callbacks while the last eligible map scan finishes.
+      if (map_job_.valid()) return;
+      Reset();
+    }
   }
+  if (alignment_.valid() && data_wrapper_->trimAlignmentBacklog()) alignment_valid_ = false;
   SuperLIO::process();
 }
 
@@ -422,6 +438,7 @@ bool SuperLIOReLoc::map_init(){
 
 
 void SuperLIOReLoc::rebuildFixedIndex(const VV3& extra) {
+  worker_index_.reset();
   const auto start = std::chrono::steady_clock::now();
   // No LRU eviction in a fixed map, even with a small configured capacity.
   // Headroom for scene-change patches + vehicle-side map updates, which never evict.
@@ -454,12 +471,56 @@ void SuperLIOReLoc::rebuildFixedIndex(const VV3& extra) {
 }
 
 
+bool SuperLIOReLoc::monitorAlignmentScan() {
+  const double scan_end = measures_.lidar.end_time;
+  const double scan_gap = scan_end - std::exchange(alignment_scan_end_, scan_end);
+  if (scan_gap <= 0.0 || scan_gap > 0.5) return false;
+  const auto& options = data_wrapper_->relocOptions();
+  if (!options.still_gate) return true;
+  int count = 0;
+  V3 gyro = V3::Zero(), acc = V3::Zero(), m2_gyro = V3::Zero(), m2_acc = V3::Zero();
+  for (const auto& imu : measures_.imu) {
+    ++count;
+    const V3 dg = imu.gyr - gyro;
+    const V3 da = imu.acc - acc;
+    gyro += dg / count;
+    acc += da / count;
+    m2_gyro += dg.cwiseProduct(imu.gyr - gyro);
+    m2_acc += da.cwiseProduct(imu.acc - acc);
+  }
+  return data_wrapper_->lastMotionCommandTime() == alignment_motion_stamp_ &&
+      data_wrapper_->cmdState() != ROSWrapper::CmdState::kMoving &&
+      imuStill(imuStats(count, gyro, acc, m2_gyro, m2_acc));
+}
+
 bool SuperLIOReLoc::kf_init(){
   const int need_init_frames = 10;
   int& imu_cout = init_imu_count_;
   int& init_frame_count = init_frame_count_;
   V3& mean_gyro = init_mean_gyro_;
   V3& mean_acce = init_mean_acce_;
+
+  std::optional<AlignmentResult> completed;
+  if (alignment_.valid()) {
+    alignment_valid_ = alignment_valid_ && !flg_get_init_guess_ && monitorAlignmentScan();
+    if (alignment_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    try {
+      auto result = alignment_.get();
+      const double scan_age = data_wrapper_->now().seconds() - measures_.lidar.end_time;
+      if (alignment_valid_ && std::abs(scan_age) <= 0.3) completed = std::move(result);
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "Relocalization job failed: " << error.what();
+    }
+    if (!completed) {
+      LOG(INFO) << "[Reloc] discarded background alignment; collecting a fresh window";
+      imu_cout = 0;
+      init_frame_count = 0;
+      init_obs_data_->clear();
+      mean_gyro.setZero();
+      mean_acce.setZero();
+      return false;
+    }
+  }
 
   /// get init guess from ROS topic.
   if(flg_get_init_guess_){
@@ -474,7 +535,7 @@ bool SuperLIOReLoc::kf_init(){
     return false;
   }
 
-  if (data_wrapper_->localization() && !has_init_pose_) {
+  if (data_wrapper_->localization() && !has_init_pose_ && !completed) {
     if (!coldStartArmed()) return false;
     if (data_wrapper_->locState() != 1) {
       LOG(INFO) << YELLOW << " ---> [Reloc] cold start: keep still, accumulating" << RESET;
@@ -482,55 +543,61 @@ bool SuperLIOReLoc::kf_init(){
     }
   }
 
-  CloudPtr point_cloud_pcl = CloudPtr(new PointCloudType());
-  for(std::size_t i = 0; i < measures_.lidar.pc->size(); i++){
-    auto p = measures_.lidar.pc->points[i];
-    PointType point;
-    point.x = p.x;
-    point.y = p.y;
-    point.z = p.z;
-    point.intensity = p.intensity;
-    point_cloud_pcl->points.push_back(point);
-  }
-
-  if(init_frame_count < need_init_frames){
-    *init_obs_data_ += *point_cloud_pcl;
-  }
-  init_frame_count++;
-
-  for(auto& imu: measures_.imu){
-    imu_cout ++;
-    if (imu_cout == 1) {
-      init_m2_gyro_.setZero();
-      init_m2_acce_.setZero();
+  if (!completed) {
+    CloudPtr point_cloud_pcl = CloudPtr(new PointCloudType());
+    for(std::size_t i = 0; i < measures_.lidar.pc->size(); i++){
+      auto p = measures_.lidar.pc->points[i];
+      PointType point;
+      point.x = p.x;
+      point.y = p.y;
+      point.z = p.z;
+      point.intensity = p.intensity;
+      point_cloud_pcl->points.push_back(point);
     }
-    const V3 d_gyro = imu.gyr - mean_gyro;
-    const V3 d_acce = imu.acc - mean_acce;
-    mean_gyro += d_gyro / imu_cout;
-    mean_acce += d_acce / imu_cout;
-    init_m2_gyro_ += d_gyro.cwiseProduct(imu.gyr - mean_gyro);
-    init_m2_acce_ += d_acce.cwiseProduct(imu.acc - mean_acce);
+
+    if(init_frame_count < need_init_frames){
+      *init_obs_data_ += *point_cloud_pcl;
+    }
+    init_frame_count++;
+
+    for(auto& imu: measures_.imu){
+      imu_cout ++;
+      if (imu_cout == 1) {
+        init_m2_gyro_.setZero();
+        init_m2_acce_.setZero();
+      }
+      const V3 d_gyro = imu.gyr - mean_gyro;
+      const V3 d_acce = imu.acc - mean_acce;
+      mean_gyro += d_gyro / imu_cout;
+      mean_acce += d_acce / imu_cout;
+      init_m2_gyro_ += d_gyro.cwiseProduct(imu.gyr - mean_gyro);
+      init_m2_acce_ += d_acce.cwiseProduct(imu.acc - mean_acce);
+    }
+
+    if(imu_cout < 20){
+      return false;
+    }
+
+    if(init_frame_count < need_init_frames){
+      return false;
+    }
+
+    // The filter starts at zero velocity: never initialize from a moving window.
+    if (data_wrapper_->localization() && !initWindowStill(imu_cout, mean_gyro, mean_acce)) {
+      imu_cout = 0;
+      init_frame_count = 0;
+      init_obs_data_->clear();
+      mean_gyro = V3::Zero();
+      mean_acce = V3::Zero();
+      return false;
+    }
+
   }
 
-  if(imu_cout < 20){
-    return false;
+  if (!completed) {
+    LOG(INFO) << YELLOW << " ---> INIT start... obs_data size: " << init_obs_data_->size()
+              << " target size: " << point_map_->size() << RESET;
   }
-
-  if(init_frame_count < need_init_frames){
-    return false;
-  }
-
-  // The filter starts at zero velocity: never initialize from a moving window.
-  if (data_wrapper_->localization() && !initWindowStill(imu_cout, mean_gyro, mean_acce)) {
-    imu_cout = 0;
-    init_frame_count = 0;
-    init_obs_data_->clear();
-    mean_gyro = V3::Zero();
-    mean_acce = V3::Zero();
-    return false;
-  }
-
-  LOG(INFO) << YELLOW << " ---> INIT start... obs_data size: " << init_obs_data_->size() << " target size: " << point_map_->size() << RESET;
 
   if (!mean_acce.allFinite() || mean_acce.norm() < 1e-3) return false;
 
@@ -552,9 +619,18 @@ bool SuperLIOReLoc::kf_init(){
 
   if (data_wrapper_->localization()) {
     const bool manual = has_init_pose_;
-    const bool aligned = alignToMap(manual, rot, init_guess_T);
-    data_wrapper_->resetInputWatchdog();
-    if (!aligned) {
+    if (!completed) {
+      if (!manual) ++cold_start_attempts_;
+      AlignmentInput input{data_wrapper_->relocOptions(), std::exchange(init_obs_data_,
+          pcl::make_shared<PointCloudType>()), g_lidar_imu, manual ? re_init_pose_ : last_good_pose_,
+          rot, manual, has_last_good_pose_, cold_start_attempts_, ndt_, genz_, fc_, kiss_};
+      alignment_valid_ = true;
+      alignment_motion_stamp_ = data_wrapper_->lastMotionCommandTime();
+      alignment_scan_end_ = measures_.lidar.end_time;
+      alignment_ = std::async(std::launch::async, &SuperLIOReLoc::alignToMap, std::move(input));
+      return false;
+    }
+    if (!completed->aligned) {
       imu_cout = 0;
       init_frame_count = 0;
       init_obs_data_->clear();
@@ -567,6 +643,8 @@ bool SuperLIOReLoc::kf_init(){
       }
       return false;
     }
+    init_guess_T = completed->pose;
+    init_from_last_pose_ = completed->from_last_pose;
   } else {
     pcl::PointCloud<pcl::PointXYZI>::Ptr tmp_src(new pcl::PointCloud<pcl::PointXYZI>());
     pcl::transformPointCloud(*init_obs_data_, *tmp_src, g_lidar_imu.matrix().cast<float>());
@@ -653,8 +731,8 @@ bool SuperLIOReLoc::kf_init(){
 }
 
 
-bool SuperLIOReLoc::alignToMap(bool manual, const M3& level_rot, M4& T_map_imu) {
-  const auto& options = data_wrapper_->relocOptions();
+SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& input) {
+  const auto& options = input.options;
   const auto start = std::chrono::steady_clock::now();
   auto elapsed = [&start]() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -662,7 +740,7 @@ bool SuperLIOReLoc::alignToMap(bool manual, const M3& level_rot, M4& T_map_imu) 
   };
 
   CloudPtr src_imu(new PointCloudType());
-  pcl::transformPointCloud(*init_obs_data_, *src_imu, g_lidar_imu.matrix().cast<float>());
+  pcl::transformPointCloud(*input.observations, *src_imu, input.lidar_imu.matrix().cast<float>());
   CloudPtr query(new PointCloudType());
   {
     const float leaf = static_cast<float>(options.genz.source_voxel);
@@ -676,28 +754,27 @@ bool SuperLIOReLoc::alignToMap(bool manual, const M3& level_rot, M4& T_map_imu) 
   Selection selection = Selection::kNone;
   // Set only when the last-pose candidate is the one accepted below; a manual
   // or origin / KISS pose that fails verification must not drop the cached one.
-  init_from_last_pose_ = false;
-  if (manual) {
+  AlignmentResult result;
+  if (input.manual) {
     // /initialpose denotes map<-lidar, while the query is in IMU.
     selection = selectCandidate(
-        query, {(re_init_pose_ * g_lidar_imu.inverse()).matrix().cast<double>()},
+        input, query, {(input.guess * input.lidar_imu.inverse()).matrix().cast<double>()},
         options.fc.max_delta_trans_manual, options.fc.max_delta_rot_deg_manual, 1, "initialpose", T);
   } else {
-    ++cold_start_attempts_;
     Eigen::Matrix4d T_level_imu = Eigen::Matrix4d::Identity();
-    T_level_imu.block<3, 3>(0, 0) = level_rot.cast<double>();
+    T_level_imu.block<3, 3>(0, 0) = input.level_rot.cast<double>();
 
-    if (options.last_pose.enable && has_last_good_pose_) {
+    if (options.last_pose.enable && input.has_last_pose) {
       // Position and yaw from the last GOOD pose, roll/pitch from this window's gravity.
       const Eigen::Matrix3d R_map_level =
-          last_good_pose_.R_.cast<double>() * T_level_imu.block<3, 3>(0, 0).transpose();
+          input.guess.R_.cast<double>() * T_level_imu.block<3, 3>(0, 0).transpose();
       Eigen::Matrix4d T_map_level = Eigen::Matrix4d::Identity();
       T_map_level.block<3, 3>(0, 0) = Eigen::AngleAxisd(std::atan2(R_map_level(1, 0), R_map_level(0, 0)),
                                                         Eigen::Vector3d::UnitZ()).toRotationMatrix();
-      T_map_level.block<3, 1>(0, 3) = last_good_pose_.t_.cast<double>();
-      selection = selectCandidate(query, {T_map_level * T_level_imu}, options.last_pose.max_delta_trans,
+      T_map_level.block<3, 1>(0, 3) = input.guess.t_.cast<double>();
+      selection = selectCandidate(input, query, {T_map_level * T_level_imu}, options.last_pose.max_delta_trans,
                                   options.last_pose.max_delta_rot_deg, 1, "last pose", T);
-      init_from_last_pose_ = selection == Selection::kAccepted;
+      result.from_last_pose = selection == Selection::kAccepted;
     }
 
     const auto& origin = options.origin_prior;
@@ -710,17 +787,17 @@ bool SuperLIOReLoc::alignToMap(bool manual, const M3& level_rot, M4& T_map_imu) 
         T_map_level.block<3, 1>(0, 3) = Eigen::Vector3d(origin.x, origin.y, origin.z);
         guesses.push_back(T_map_level * T_level_imu);
       }
-      selection = selectCandidate(query, guesses, origin.max_delta_trans,
+      selection = selectCandidate(input, query, guesses, origin.max_delta_trans,
                                   origin.yaw_step_deg / 2 + 10.0, 1, "origin", T);
     }
     // An ambiguous scene stays ambiguous for KISS: retry with the next window.
-    if (selection == Selection::kNone && kiss_) {
+    if (selection == Selection::kNone && input.kiss) {
       CloudPtr level(new PointCloudType());
       pcl::transformPointCloud(*src_imu, *level, T_level_imu.cast<float>());
       std::vector<Eigen::Matrix4d> guesses;
-      for (const auto& kiss : kiss_->Match(level))
+      for (const auto& kiss : input.kiss->Match(level))
         if (kiss.valid) guesses.push_back(kiss.T_map_query * T_level_imu);
-      selection = selectCandidate(query, guesses, options.fc.max_delta_trans_kiss,
+      selection = selectCandidate(input, query, guesses, options.fc.max_delta_trans_kiss,
                                   options.fc.max_delta_rot_deg_kiss,
                                   static_cast<std::size_t>(options.kiss.min_agreeing_candidates),
                                   "kiss", T);
@@ -728,21 +805,22 @@ bool SuperLIOReLoc::alignToMap(bool manual, const M3& level_rot, M4& T_map_imu) 
   }
 
   if (selection != Selection::kAccepted) {
-    LOG(WARNING) << RED << " ---> [FC-Init] " << (manual ? "initialpose" : "cold start attempt ")
-                 << (manual ? std::string() : std::to_string(cold_start_attempts_))
+    LOG(WARNING) << RED << " ---> [FC-Init] " << (input.manual ? "initialpose" : "cold start attempt ")
+                 << (input.manual ? std::string() : std::to_string(input.attempt))
                  << " failed (" << elapsed() << " ms)" << RESET;
-    return false;
+    return result;
   }
   LOG(INFO) << GREEN << " ---> [FC-Init] accepted (" << elapsed() << " ms)" << RESET;
-  T_map_imu = T.cast<scalar>();
-  return true;
+  result.pose = T.cast<scalar>();
+  result.aligned = true;
+  return result;
 }
 
 
 SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
-    const CloudPtr& query, const std::vector<Eigen::Matrix4d>& guesses, double max_delta_trans,
+    const AlignmentInput& input, const CloudPtr& query, const std::vector<Eigen::Matrix4d>& guesses, double max_delta_trans,
     double max_delta_rot_deg, std::size_t min_passed, const char* label, Eigen::Matrix4d& T_map_imu) {
-  const auto& options = data_wrapper_->relocOptions();
+  const auto& options = input.options;
   struct Passed {
     Eigen::Matrix4d T;
     FcGate::Report report;
@@ -753,13 +831,13 @@ SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
     // guesses can be a metre or more and 10-20 degrees off.
     Eigen::Matrix4d refined = guesses[i];
     CloudPtr unused(new PointCloudType());
-    ndt_->setInputSource(query);
-    ndt_->align(*unused, guesses[i].cast<float>());
-    const Eigen::Matrix4d coarse = ndt_->getFinalTransformation().cast<double>();
-    if (ndt_->hasConverged() && coarse.allFinite()) refined = coarse;
+    input.ndt->setInputSource(query);
+    input.ndt->align(*unused, guesses[i].cast<float>());
+    const Eigen::Matrix4d coarse = input.ndt->getFinalTransformation().cast<double>();
+    if (input.ndt->hasConverged() && coarse.allFinite()) refined = coarse;
     FcGate::Report report;
-    if (genz_->Refine(query, refined, refined))
-      report = fc_->Check(query, guesses[i], refined, max_delta_trans, max_delta_rot_deg);
+    if (input.genz->Refine(query, refined, refined))
+      report = input.fc->Check(query, guesses[i], refined, max_delta_trans, max_delta_rot_deg);
     const Eigen::Vector3d t = refined.block<3, 1>(0, 3);
     LOG(INFO) << (report.pass ? GREEN : RED) << " ---> [FC-Init] " << label << " candidate "
               << i + 1 << "/" << guesses.size() << (report.pass ? " PASS" : " REJECT")
@@ -870,7 +948,10 @@ void SuperLIOReLoc::updateVehicleLayer() {
     const V3 world = pose.R_ * body + pose.t_;
     if (inVehicleRegion(world)) points.push_back(world);
   }
-  if (ivox_->insertNew(points, &layer_cloud_) > 0) data_wrapper_->pubVehicleLayer(layer_cloud_);
+  if (ivox_->insertNew(points, &layer_cloud_) > 0) {
+    worker_index_.reset();
+    data_wrapper_->pubVehicleLayer(layer_cloud_);
+  }
 }
 
 void SuperLIOReLoc::updateDynamicMap() {
@@ -934,6 +1015,9 @@ void SuperLIOReLoc::updateDynamicMap() {
 
   const double stamp = state.timestamp > 0.0 ? state.timestamp : data_wrapper_->now().seconds();
 
+  DynamicMapUpdater::ScanUpdateInput in;
+  in.stamp = stamp;
+  in.frame_still = frame_still_;
   if (collect_evidence) {
     Eigen::Matrix2d H_xy = Eigen::Matrix2d::Zero();
     for (const auto& [bkey, blk] : wall_blocks) {
@@ -956,13 +1040,11 @@ void SuperLIOReLoc::updateDynamicMap() {
     }
     const double mean_omega = measures_.imu.empty() ? 0.0 : (omega_sum / measures_.imu.size());
 
-    DynamicMapUpdater::ScanUpdateInput in;
-    in.stamp = stamp;
+
     in.pose = SE3(state.R, state.p);
     in.lidar_lever_arm = g_lidar_imu.t_;
     in.velocity = state.v;
     in.angular_speed = std::max(mean_omega, 0.7 * omega_peak);
-    in.frame_still = frame_still_;
     in.driverseat_collecting = data_wrapper_->vehicleCollecting();
     in.ds_size = ds_undistort_->size();
     in.matched = matched;
@@ -972,22 +1054,98 @@ void SuperLIOReLoc::updateDynamicMap() {
     in.base_wall_matched = base_wall_matched;
     in.wall_min_eigenvalue = lambda_min;
     in.wall_anisotropy = anisotropy;
-    in.scan_undistort_imu = scan_undistort_full_.get();
-    in.scan_ray_origins_imu = &scan_ray_origins_imu_;
-    in.scan_undistort_valid = &scan_undistort_valid_;
-    in.in_vehicle_zone = [this](const V3& p) { return inVehicleExclusionZone(p); };
-
-    if (map_updater_->processScan(in, *ivox_)) {
-      data_wrapper_->pubMapPatch(map_updater_->buildPatchDebugCloud());
-    }
   }
 
-  map_updater_->maybeScheduleCommit(stamp, frame_still_);
+  // A running job owns the updater and its working index. When busy, leave
+  // the current scan to localization and offer the next available scan.
+  CloudPtr scan;
+  VV3 origins;
+  std::vector<uint8_t> valid;
+  if (collect_evidence) {
+    scan = pcl::make_shared<PointCloudType>(*scan_undistort_full_);
+    origins = scan_ray_origins_imu_;
+    valid = scan_undistort_valid_;
+  }
+  const bool has_vehicle = !vehicle_points_.empty();
+  const scalar pad = static_cast<scalar>(cfg.vehicle_exclude_margin);
+  const V3 lo = region_lo_ - V3(pad, pad, scalar(0.5));
+  const V3 hi = region_hi_ + V3(pad, pad, scalar(0.5));
+  in.in_vehicle_zone = [has_vehicle, lo, hi, c = vehicle_cos_, s = vehicle_sin_](const V3& p) {
+    const V3 box(c * p.x() + s * p.y(), -s * p.x() + c * p.y(), p.z());
+    return has_vehicle && (box.array() >= lo.array()).all() && (box.array() <= hi.array()).all();
+  };
+  if (!map_worker_.joinable()) startMapWorker();
+  std::packaged_task<MapUpdateResult()> job(
+      [this, in = std::move(in), scan = std::move(scan), origins = std::move(origins),
+       valid = std::move(valid), index = ivox_, retired = std::move(retired_index_)]() mutable {
+        const auto start = std::chrono::steady_clock::now();
+        retired.reset();
+        MapUpdateResult result;
+        if (scan) {
+          if (!worker_index_) worker_index_ = index->cloneVoxels();
+          in.scan_undistort_imu = scan.get();
+          in.scan_ray_origins_imu = &origins;
+          in.scan_undistort_valid = &valid;
+          if (map_updater_->processScan(in, *worker_index_)) {
+            result.index = worker_index_->cloneVoxels();
+            result.patch = map_updater_->buildPatchDebugCloud();
+          }
+        }
+        map_updater_->maybeScheduleCommit(in.stamp, in.frame_still);
+        map_updater_->pollCommitResult(result.commit);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (elapsed >= std::chrono::milliseconds(100)) {
+          LOG(INFO) << "[LocLatency] scan_end=" << std::fixed << std::setprecision(6) << in.stamp
+                    << " map_worker_ms=" << std::chrono::duration<double, std::milli>(elapsed).count();
+        }
+        return result;
+      });
+  map_job_ = job.get_future();
+  {
+    std::lock_guard lock(map_worker_mutex_);
+    queued_map_job_ = std::move(job);
+  }
+  map_worker_ready_.notify_one();
+}
+
+void SuperLIOReLoc::startMapWorker() {
+  map_worker_ = std::jthread([this](std::stop_token stop) {
+    for (;;) {
+      std::packaged_task<MapUpdateResult()> job;
+      {
+        std::unique_lock lock(map_worker_mutex_);
+        if (!map_worker_ready_.wait(lock, stop, [this] { return queued_map_job_.valid(); })) return;
+        job = std::move(queued_map_job_);
+      }
+      job();
+    }
+  });
+}
+
+void SuperLIOReLoc::finishMapUpdate(bool wait) {
+  if (!map_job_.valid()) return;
+  if (!wait && map_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+  MapUpdateResult result;
+  try {
+    result = map_job_.get();
+  } catch (const std::exception& error) {
+    LOG(ERROR) << "Dynamic map job failed: " << error.what();
+    worker_index_.reset();
+    rebuildFixedIndex(vehicle_points_);
+    ivox_->insertNew(layer_cloud_);
+    return;
+  }
+  if (result.index) {
+    retired_index_ = std::exchange(ivox_, std::move(result.index));
+    data_wrapper_->pubMapPatch(result.patch);
+  }
+  applyCommitResult(std::move(result.commit));
 }
 
 void SuperLIOReLoc::applyCommitResult(DynamicMapUpdater::CommitResult&& commit) {
   if (!commit.success) return;
   if (commit.pcd_synced && commit.updated_map) {
+    alignment_valid_ = false;
     point_map_ = commit.updated_map;
     data_wrapper_->set_global_map(point_map_);
   }
@@ -1013,6 +1171,8 @@ void SuperLIOReLoc::applyCommitResult(DynamicMapUpdater::CommitResult&& commit) 
 }
 
 bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
+  alignment_valid_ = false;
+  finishMapUpdate(true);
   if (!map_updater_) {
     message = "DynamicMapUpdater is not initialized";
     return false;
@@ -1068,6 +1228,7 @@ bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
 
 void SuperLIOReLoc::UpdateMap() {
   if (data_wrapper_->localization()) {
+    if (map_job_.valid()) return;
     updateVehicleLayer();
     updateDynamicMap();
     return;

@@ -805,6 +805,24 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
 }
 
 
+bool ROSWrapper::trimAlignmentBacklog() {
+  constexpr std::size_t max_scans = 4;
+  constexpr double imu_history_seconds = 0.6;
+  const bool drop_scan = lidar_buffer_.size() > max_scans;
+  if (drop_scan) {
+    lidar_buffer_.erase(lidar_buffer_.begin(), lidar_buffer_.end() - max_scans);
+    lidar_pushed_ = false;
+  }
+  const double cutoff = last_timestamp_imu_ - imu_history_seconds;
+  bool drop_imu = false;
+  // Keep one sample before the cutoff for time sync.
+  while (imu_buffer_.size() > 1 && imu_buffer_[1].secs < cutoff) {
+    drop_imu = true;
+    imu_buffer_.pop_front();
+  }
+  return drop_scan || drop_imu;
+}
+
 bool ROSWrapper::sync_measure(MeasureGroup& meas){
   if (lidar_buffer_.empty() || imu_buffer_.empty()) {
     return false;
