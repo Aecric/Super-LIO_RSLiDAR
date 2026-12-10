@@ -3,6 +3,7 @@
 
 #include <sys/resource.h>
 #include <ctime>
+#include <fstream>
 #include <unordered_map>
 #include <tbb/parallel_for.h>
 #include <tbb/blocked_range.h>
@@ -563,15 +564,118 @@ bool SuperLIO::saveCorrectedKeyframeMap()
 }
 
 
-inline double get_cpu_time_seconds() {
-  struct rusage usage;
-  getrusage(RUSAGE_SELF, &usage);
-  return usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6 +
-         usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6;
+namespace {
+
+int64_t CurrentThreadCpuNs() {
+  timespec cpu{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) != 0) return -1;
+  return int64_t{cpu.tv_sec} * 1000000000 + cpu.tv_nsec;
 }
+
+struct CallerTiming {
+  int64_t runqueue_ns = -1;
+  long voluntary = -1;
+  long involuntary = -1;
+
+  static CallerTiming read() {
+    CallerTiming timing;
+    // Linux can leave schedstat's run-queue counter at zero when disabled.
+    std::ifstream schedstat("/proc/thread-self/schedstat");
+    int64_t runtime_ns = 0;
+    int64_t runqueue_ns = 0;
+    if (schedstat >> runtime_ns >> runqueue_ns) timing.runqueue_ns = runqueue_ns;
+    rusage usage{};
+    if (getrusage(RUSAGE_THREAD, &usage) == 0) {
+      timing.voluntary = usage.ru_nvcsw;
+      timing.involuntary = usage.ru_nivcsw;
+    }
+    return timing;
+  }
+};
+
+class StageTiming {
+ public:
+  explicit StageTiming(bool enabled) : enabled_(enabled) {
+    if (!enabled_) return;
+    caller_start_ = CallerTiming::read();
+    cpu_start_ns_ = CurrentThreadCpuNs();
+    start_ = Clock::now();
+  }
+
+  void markPrepared() {
+    if (enabled_) prepare_ms_ = ms(Clock::now() - start_);
+  }
+
+  template <typename Body>
+  void parallelFor(std::size_t count, const Body& body) {
+    const tbb::blocked_range<std::size_t> range(0, count);
+    if (!enabled_) {
+      tbb::parallel_for(range, body);
+      return;
+    }
+
+    tbb::enumerable_thread_specific<int64_t> task_cpu_ns;
+    const auto parallel_start = Clock::now();
+    tbb::parallel_for(range, [&](const auto& chunk) {
+      auto& thread_cpu_ns = task_cpu_ns.local();
+      const auto start_ns = CurrentThreadCpuNs();
+      body(chunk);
+      const auto end_ns = CurrentThreadCpuNs();
+      if (start_ns >= 0 && end_ns >= start_ns) thread_cpu_ns += end_ns - start_ns;
+    });
+    const double parallel_ms = ms(Clock::now() - parallel_start);
+    parallel_ms_ += parallel_ms;
+    max_parallel_ms_ = std::max(max_parallel_ms_, parallel_ms);
+    ++parallel_calls_;
+    peak_task_threads_ = std::max(peak_task_threads_, task_cpu_ns.size());
+    for (const auto cpu : task_cpu_ns) task_cpu_ns_ += cpu;
+  }
+
+  void report(const rclcpp::Logger& logger, const char* stage, double scan_end,
+              std::size_t points, std::size_t imu_samples) const {
+    if (!enabled_) return;
+    const double wall_ms = ms(Clock::now() - start_);
+    if (wall_ms < 50.0) return;
+    const auto cpu_end_ns = CurrentThreadCpuNs();
+    const auto caller_end = CallerTiming::read();
+    const auto delta = [](auto begin, auto end) { return begin >= 0 && end >= begin ? end - begin : -1; };
+    const auto runqueue_ns = delta(caller_start_.runqueue_ns, caller_end.runqueue_ns);
+    const auto cpu_ns = delta(cpu_start_ns_, cpu_end_ns);
+    RCLCPP_WARN(logger,
+        "[LocStageTiming] scan_end=%.6f stage=%s points=%zu imu_samples=%zu wall_ms=%.1f "
+        "prepare_ms=%.1f tbb_ms=%.1f tbb_max_ms=%.1f tbb_calls=%zu tbb_task_cpu_ms=%.1f "
+        "tbb_peak_task_threads=%zu caller_cpu_ms=%.1f caller_runqueue_ms=%.1f "
+        "caller_voluntary_cs=%ld caller_involuntary_cs=%ld",
+        scan_end, stage, points, imu_samples, wall_ms, prepare_ms_, parallel_ms_,
+        max_parallel_ms_, parallel_calls_, task_cpu_ns_ / 1e6, peak_task_threads_,
+        cpu_ns < 0 ? -1.0 : cpu_ns / 1e6, runqueue_ns < 0 ? -1.0 : runqueue_ns / 1e6,
+        delta(caller_start_.voluntary, caller_end.voluntary),
+        delta(caller_start_.involuntary, caller_end.involuntary));
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  static double ms(Clock::duration duration) {
+    return std::chrono::duration<double, std::milli>(duration).count();
+  }
+
+  bool enabled_;
+  Clock::time_point start_{};
+  CallerTiming caller_start_;
+  int64_t cpu_start_ns_ = -1;
+  double prepare_ms_ = 0.0;
+  double parallel_ms_ = 0.0;
+  double max_parallel_ms_ = 0.0;
+  int64_t task_cpu_ns_ = 0;
+  std::size_t parallel_calls_ = 0;
+  std::size_t peak_task_threads_ = 0;
+};
+
+}  // namespace
 
 
 void SuperLIO::Propagation_Undistort(){
+  StageTiming timing(data_wrapper_->imuProbeGroup() != nullptr);
   propagate_states_.clear();
   propagate_states_.emplace_back(kf_->GetDynamicState());
   kf_->SetObsTime(measures_.lidar.end_time);
@@ -606,8 +710,8 @@ void SuperLIO::Propagation_Undistort(){
   const double min_cov_time = propagate_states_.empty() ? 0.0 : (propagate_states_.front().time - 0.005);
   const double max_cov_time = propagate_states_.empty() ? -1.0 : (propagate_states_.back().time + 0.005);
 
-  tbb::parallel_for(
-  tbb::blocked_range<size_t>(0, ptsize),
+  timing.markPrepared();
+  timing.parallelFor(ptsize,
   [&](const tbb::blocked_range<size_t>& r) {
     V3 p_h, v_h, acc_t;
     for (size_t idx = r.begin(); idx < r.end(); ++idx) {  
@@ -677,6 +781,8 @@ void SuperLIO::Propagation_Undistort(){
       scan_undistort_valid_[idx] = 1;
     }
   });
+  timing.report(data_wrapper_->get_logger(), "deskew", measures_.lidar.end_time,
+                ptsize, measures_.imu.size());
 }
 
 
@@ -694,6 +800,7 @@ struct ThreadACC{
 
 
 void SuperLIO::Observe(){
+  StageTiming timing(data_wrapper_->imuProbeGroup() != nullptr);
   size_t ptsize = ds_undistort_->size();
   
   static std::vector<float> _lengths;
@@ -723,6 +830,7 @@ void SuperLIO::Observe(){
 
   ivox_->reset_max_group();
   int iter_num = 0;
+  timing.markPrepared();
 
   kf_->UpdateObserve([&, this](const ESKF::KFState &kf_state, M6 &HTVH, V6 &HTVr) {
     const SE3 pose = kf_state.pose;
@@ -731,8 +839,7 @@ void SuperLIO::Observe(){
 
     tbb::enumerable_thread_specific<ThreadACC> tls_acc;
 
-    tbb::parallel_for(
-      tbb::blocked_range<size_t>(0, effect_knn_num_),
+    timing.parallelFor(effect_knn_num_,
       [&](const tbb::blocked_range<size_t>& r) {
         KNNHeapType top_K;
         auto& local_acc = tls_acc.local();
@@ -802,6 +909,9 @@ void SuperLIO::Observe(){
 
     iter_num++;
   });
+
+  timing.report(data_wrapper_->get_logger(), "observe", measures_.lidar.end_time,
+                ptsize, measures_.imu.size());
 
   frame_num_++;
 }
