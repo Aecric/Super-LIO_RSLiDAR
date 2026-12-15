@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "lio/ESKF.h"
+#include "lio/imu_pose_prediction.h"
 
 namespace LI2Sup {
 namespace {
@@ -17,6 +18,55 @@ void ExpectRotation(const M3& rotation) {
   EXPECT_LT((rotation.transpose() * rotation - M3::Identity()).norm(), 2e-6);
   const M3 expected = Eigen::AngleAxis<scalar>(kSteps * kYawStep, V3::UnitZ()).toRotationMatrix();
   EXPECT_LT((rotation - expected).norm(), 1e-3);
+}
+
+TEST(ImuPosePrediction, ReplaysBufferedImuFromAnOlderCorrection) {
+  ImuPosePrediction prediction;
+  IMUData imu;
+  imu.acc = V3(2, 0, 10);
+  for (int step = 0; step <= 40; ++step) {
+    imu.secs = 10.0 + step * 0.01;
+    prediction.addImu(imu);
+  }
+  SysState corrected(10.105, SO3(), V3(1, 0, 0), V3(0.5, 0, 0));
+  prediction.anchor(corrected, 1.0f, V3(0, 0, -10), 0.5);
+  ASSERT_TRUE(prediction.estimate());
+  const double dt = imu.secs - corrected.timestamp;
+  EXPECT_DOUBLE_EQ(prediction.estimate()->timestamp, imu.secs);
+  EXPECT_NEAR(prediction.estimate()->p.x(), 1 + 0.5 * dt + dt * dt, 1e-5);
+  EXPECT_NEAR(prediction.estimate()->p.z(), 0, 1e-5);
+  EXPECT_NEAR(prediction.estimate()->v.x(), 0.5 + 2 * dt, 1e-5);
+
+  corrected.p.x() += 2;
+  prediction.anchor(corrected, 1.0f, V3(0, 0, -10), 0.5);
+  ASSERT_TRUE(prediction.estimate());
+  EXPECT_NEAR(prediction.estimate()->p.x(), 3 + 0.5 * dt + dt * dt, 1e-5);
+}
+
+TEST(ImuPosePrediction, SuppressesOutputAcrossGapsAndBeyondHorizon) {
+  ImuPosePrediction prediction;
+  IMUData imu;
+  imu.secs = 10.0;
+  prediction.addImu(imu);
+  imu.secs = 10.1;
+  prediction.addImu(imu);
+  prediction.anchor(SysState(10.0), 1.0f, V3::Zero(), 0.5);
+  EXPECT_FALSE(prediction.estimate());
+
+  prediction.anchor(SysState(9.0), 1.0f, V3::Zero(), 0.5);
+  EXPECT_FALSE(prediction.estimate());
+  prediction.anchor(SysState(10.1), 1.0f, V3::Zero(), 0.05);
+  ASSERT_TRUE(prediction.estimate());
+  imu.secs = 10.13;
+  prediction.addImu(imu);
+  ASSERT_TRUE(prediction.estimate());
+  imu.secs = 10.16;
+  prediction.addImu(imu);
+  EXPECT_FALSE(prediction.estimate());
+
+  prediction.clear();
+  prediction.anchor(SysState(10.16), 1.0f, V3::Zero(), 0.5);
+  EXPECT_FALSE(prediction.estimate());
 }
 
 TEST(EskfRotation, ScanPropagationMaintainsOrthonormality) {

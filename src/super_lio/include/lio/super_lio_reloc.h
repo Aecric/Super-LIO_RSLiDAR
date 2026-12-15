@@ -4,6 +4,9 @@
 #define SUPER_LIO_RELOCATION_H_
 
 
+#include <condition_variable>
+#include <future>
+#include <thread>
 #include <memory>
 
 #include <pcl/registration/ndt.h>
@@ -43,13 +46,51 @@ private:
 
   /// Localization mode: KISS (cold start) or NDT (/initialpose) -> GenZ-ICP -> FC.
   /// level_rot rotates the IMU frame into the gravity-levelled frame.
-  bool alignToMap(bool manual, const BASIC::M3& level_rot, BASIC::M4& T_map_imu);
+  using Ndt = pcl::NormalDistributionsTransform<BASIC::PointType, BASIC::PointType>;
+  struct AlignmentInput {
+    RelocOptions options;
+    BASIC::CloudPtr observations;
+    BASIC::SE3 lidar_imu;
+    BASIC::SE3 guess;
+    BASIC::M3 level_rot;
+    bool manual;
+    bool has_last_pose;
+    int attempt;
+    Ndt::Ptr ndt;
+    std::shared_ptr<GenzRefiner> genz;
+    std::shared_ptr<FcGate> fc;
+    std::shared_ptr<KissGlobalMatcher> kiss;
+  };
+  struct AlignmentResult {
+    BASIC::M4 pose = BASIC::M4::Identity();
+    bool aligned = false;
+    bool from_last_pose = false;
+  };
+  static AlignmentResult alignToMap(const AlignmentInput& input);
   enum class Selection { kAccepted, kNone, kAmbiguous };
-  /// Verify every T_map_imu guess (NDT coarse -> GenZ-ICP -> FC) and pick the
-  /// best passing one. kNone also when fewer than min_passed pass.
-  Selection selectCandidate(const BASIC::CloudPtr& query, const std::vector<Eigen::Matrix4d>& guesses,
+  static Selection selectCandidate(const AlignmentInput& input, const BASIC::CloudPtr& query,
+                            const std::vector<Eigen::Matrix4d>& guesses,
                             double max_delta_trans, double max_delta_rot_deg, std::size_t min_passed,
                             const char* label, Eigen::Matrix4d& T_map_imu);
+  std::future<AlignmentResult> alignment_;
+  bool alignment_valid_ = false;
+  double alignment_scan_end_ = 0;
+  double alignment_motion_stamp_ = 0;
+  bool monitorAlignmentScan();
+  void finishMapUpdate(bool wait);
+  struct MapUpdateResult {
+    OctVoxMapType::Ptr index;
+    BASIC::CloudPtr patch;
+    DynamicMapUpdater::CommitResult commit;
+  };
+  std::future<MapUpdateResult> map_job_;
+  std::packaged_task<MapUpdateResult()> queued_map_job_;
+  std::mutex map_worker_mutex_;
+  std::condition_variable_any map_worker_ready_;
+  std::jthread map_worker_;
+  void startMapWorker();
+  OctVoxMapType::Ptr worker_index_;
+  OctVoxMapType::Ptr retired_index_;
   bool coldStartArmed() const;
 
   /// Standstill evidence over a set of IMU samples (Welford sums per axis).
@@ -92,9 +133,9 @@ private:
   bool flg_get_init_guess_ = false;
   BASIC::SE3 re_init_pose_;
 
-  std::unique_ptr<KissGlobalMatcher> kiss_;
-  std::unique_ptr<GenzRefiner> genz_;
-  std::unique_ptr<FcGate> fc_;
+  std::shared_ptr<KissGlobalMatcher> kiss_;
+  std::shared_ptr<GenzRefiner> genz_;
+  std::shared_ptr<FcGate> fc_;
   pcl::NormalDistributionsTransform<BASIC::PointType, BASIC::PointType>::Ptr ndt_;
   int cold_start_attempts_ = 0;
   // Last pose reported GOOD (T_map_imu): the first cold start guess. Survives Reset().

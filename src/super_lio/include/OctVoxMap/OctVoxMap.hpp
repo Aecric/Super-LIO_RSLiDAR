@@ -115,6 +115,12 @@ public:
     counts_[local_idx] = 1;
   }
 
+  OctVox(const OctVox& other) : base_mask_(other.base_mask_), counts_(other.counts_) {
+    for (std::size_t i = 0; i < counts_.size(); ++i) {
+      if (counts_[i] != UNINIT_MASK) points_[i] = other.points_[i];
+    }
+  }
+
   ~OctVox() {}
 
   void AddPoint(const Point& pt, uint8_t local_idx, bool is_base = false) {
@@ -246,6 +252,18 @@ public:
     inv_resolution_ = 1.0 / resolution_;
     sub_resolution_ = resolution_ / 2.0;
     sub_inv_resolution_ = 1.0 / sub_resolution_;
+  }
+
+  /// Copy voxel contents and rebuild the index's list iterators.
+  Ptr cloneVoxels() const {
+    auto copy = std::make_shared<OctVoxMap>();
+    copy->SetOptions(Options{resolution_, capacity_});
+    for (const auto& voxel : data_) copy->data_.push_back(voxel);
+    copy->grids_.reserve(grids_.size());
+    for (auto it = copy->data_.begin(); it != copy->data_.end(); ++it) {
+      copy->grids_.emplace(it->first, it);
+    }
+    return copy;
   }
 
   void insert(const Points& cloud_world);

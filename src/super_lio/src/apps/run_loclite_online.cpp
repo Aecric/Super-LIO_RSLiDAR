@@ -1,4 +1,5 @@
 #include <iostream>
+#include <thread>
 #include <string>
 #include <vector>
 #include "lio/super_lio_reloc.h"
@@ -42,7 +43,27 @@ int main(int argc, char** argv) {
     lio->init();
     if (!LI2Sup::g_flag_run) throw std::runtime_error("Failed to load fixed map");
     auto timer = wrapper->create_wall_timer(std::chrono::milliseconds(2),
-        [lio]() { lio->process(); }, wrapper->getSensorCallbackGroup());
+        [lio, wrapper]() {
+          const auto start = std::chrono::steady_clock::now();
+          lio->process();
+          const auto elapsed = std::chrono::steady_clock::now() - start;
+          if (wrapper->imuProbeGroup() && elapsed >= std::chrono::milliseconds(100)) {
+            RCLCPP_WARN(wrapper->get_logger(), "[LocLatency] process_ms=%.1f",
+                        std::chrono::duration<double, std::milli>(elapsed).count());
+          }
+        }, wrapper->getSensorCallbackGroup());
+    // Only the duplicate IMU reader runs here. All filter and sensor-buffer
+    // mutations stay on the original single-threaded executor.
+    rclcpp::executors::SingleThreadedExecutor probe_executor;
+    std::jthread probe_thread;
+    if (auto group = wrapper->imuProbeGroup()) {
+      probe_executor.add_callback_group(group, wrapper->get_node_base_interface());
+      probe_thread = std::jthread([&](std::stop_token stop) {
+        while (rclcpp::ok() && !stop.stop_requested()) {
+          probe_executor.spin_once(std::chrono::milliseconds(50));
+        }
+      });
+    }
     rclcpp::spin(wrapper);
     rclcpp::shutdown();
     return 0;

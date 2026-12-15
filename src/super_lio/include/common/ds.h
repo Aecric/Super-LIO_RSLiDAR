@@ -2,6 +2,9 @@
 #ifndef LI2Sup_DS_COMMON_H
 #define LI2Sup_DS_COMMON_H
 
+#include <chrono>
+#include <cstdint>
+#include <optional>
 #include <queue>
 #include <deque>
 #include <string>
@@ -126,6 +129,17 @@ struct IMUData{
 
 struct LidarData
 {
+  struct Timing {
+    using Clock = std::chrono::steady_clock;
+    int64_t dds_write_ns = 0;
+    int64_t callback_system_ns = 0;
+    double callback_ros_time = 0;
+    Clock::time_point callback, enqueued, synchronized;
+    double imu_at_enqueue = -1;
+    double imu_at_sync = -1;
+    std::size_t queue_at_sync = 0;
+  };
+  std::optional<Timing> timing;
   double start_time = 0.0;
   double end_time = 0.0;
   pcl::PointCloud<LI2Sup::PointXTZIT>::Ptr pc{nullptr};

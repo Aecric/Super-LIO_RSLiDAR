@@ -48,6 +48,7 @@
 #include "super_lio_loop_msgs/srv/get_corrected_poses.hpp"
 
 
+#include "ros/imu_latency_probe.h"
 #include "lio/params.h"
 #include "basic/alias.h"
 #include "basic/logs.h"
@@ -55,6 +56,7 @@
 #include "common/ds.h"
 
 #include "lio/ESKF.h"
+#include "lio/imu_pose_prediction.h"
 #include "lio/reloc/reloc_options.h"
 #include "OctVoxMap/OctVoxMap.hpp"
 
@@ -71,11 +73,17 @@ public:
   ~ROSWrapper(){};
   using Ptr = std::shared_ptr<ROSWrapper>;
   bool sync_measure(MeasureGroup&);
+  bool trimAlignmentBacklog();
 
   void setESKF(ESKF::Ptr& eskf) { eskf_ = eskf;}
 
   void clear(){
     lidar_buffer_.clear();
+    synchronized_lidar_timing_.reset();
+    imu_prediction_.clear();
+    last_prediction_stamp_ = -1;
+    last_timed_lidar_output_ = {};
+    last_timed_scan_end_ = -1;
     imu_buffer_.clear();
     lidar_pushed_ = false;
     last_timestamp_imu_ = -1.0;
@@ -101,6 +109,7 @@ public:
   /// Commanded velocity (still.cmd_vel_topic): idle = zero for cmd_hold_sec.
   enum class CmdState { kIdle, kMoving, kUnknown };
   CmdState cmdState() const;
+  double lastMotionCommandTime() const { return last_cmd_motion_; }
   /// Vehicle cloud change for the fixed map (vehicle.*): true once per newly
   /// accepted cloud (points filled) and once when it expires (points empty).
   bool takeVehicleUpdate(BASIC::VV3& points, BASIC::scalar& yaw);
@@ -160,14 +169,34 @@ public:
     return cb_sensor_;
   }
 
+  rclcpp::CallbackGroup::SharedPtr imuProbeGroup() const { return cb_probe_; }
+
 private:
+  void recordImuArrival(bool independent, const sensor_msgs::msg::Imu& msg,
+                        const rclcpp::MessageInfo& info);
+  rclcpp::CallbackGroup::SharedPtr cb_probe_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_probe_;
+  ImuLatencyProbe imu_probe_;
+  std::mutex imu_probe_log_mutex_;
+  rclcpp::Clock diagnostic_clock_{RCL_STEADY_TIME};
   void imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg);
-  void livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg);
+  void livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg,
+                    const rclcpp::MessageInfo& info);
+  void reportLidarTiming(double pose_stamp);
+  std::optional<LidarData::Timing> synchronized_lidar_timing_;
+  double synchronized_scan_end_ = 0;
+  double last_timed_scan_end_ = -1;
+  LidarData::Timing::Clock::time_point last_timed_lidar_output_, last_lidar_timing_log_;
   void stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
 
   void setupLocalization();
   void setupCmdVel();
   void publishLocalization(const NavState& state);
+  void publishImuPrediction(bool corrected);
+  ImuPosePrediction imu_prediction_;
+  double prediction_max_horizon_ = 0.5;
+  double last_prediction_stamp_ = -1;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr prediction_pub_;
   void publishLocStatus();
   bool localization_ = false;
   int loc_state_ = 5;

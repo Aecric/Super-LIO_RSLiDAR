@@ -55,6 +55,7 @@ jobs:
 
           TAG="${RAW_TAG}"
           VERSION="${RAW_TAG#v}"
+          VERSION="${VERSION/-rc/~rc}"
           VERSION="$(echo "${VERSION}" | tr ':_' '..')"
           if ! echo "${VERSION}" | grep -qE '^[0-9][0-9A-Za-z.+:~_-]*$'; then
               echo "::error::Tag '${RAW_TAG}' does not produce a valid Debian version"
@@ -229,5 +230,5 @@ jobs:
             matching Super-LIO package with `sudo apt install ./<package>.deb`.
           files: release-assets/*.deb
           draft: false
-          prerelease: false
-          make_latest: true
+          prerelease: ${{ contains(needs.setup.outputs.tag, '-rc') }}
+          make_latest: ${{ !contains(needs.setup.outputs.tag, '-rc') }}
