@@ -36,6 +36,7 @@ struct RelocOptions {
     double still_max_speed = 0.08;
     double sigma_vx = 0.05, sigma_vy = 0.03, sigma_vz = 0.05;
     double pure_rot_sigma_v = 0.01;
+    double max_yaw_error = 0.15;  // rad/s, pure rotation wheel vs chassis gyro
     double max_innovation = 0.5;  // m/s, zero disables gating
     bool use_tf = true;
     std::vector<double> lidar_to_base_xyz_rpy{0, 0, 0, 0, 0, 0};  // m, rad
@@ -44,13 +45,13 @@ struct RelocOptions {
   } wheel_odom;
 
   /// Tracking uses fresh wheel speeds or falls back to commanded velocity.
-  /// IMU limits veto standstill in either case. Initialization uses cmd_vel and IMU.
+  /// IMU limits veto standstill in either case. Wheel and command motion veto initialization.
   struct Still {
     // Final command to the chassis (twist_mux output). Empty: no command
-    // source, the init gate uses IMU only and ZUPT requires fresh wheels.
+    // source, the init gate still checks wheel motion and ZUPT requires fresh wheels.
     std::string cmd_vel_topic = "/cmd_vel";
     bool cmd_vel_stamped = false;  // geometry_msgs/TwistStamped instead of Twist
-    double cmd_hold_sec = 0.3;     // braking / coasting margin after the last non-zero command
+    double cmd_hold_sec = 1.0;     // braking / coasting margin after the last non-zero command
     double max_gyro_mean = 0.05;   // rad/s, includes the gyro bias
     double max_gyro_std = 0.03;    // rad/s, norm of per-axis std
     double max_acc_std = 0.25;     // m/s^2, norm of per-axis std
@@ -84,8 +85,7 @@ struct RelocOptions {
   /// first still scan is held by a strong pose observation. Unmapped things
   /// moving right next to the sensor while parked (the arm in the door, people)
   /// otherwise pull the pose, which ZUPT (velocity only) cannot stop. Wheel mode
-  /// releases the anchor on any standstill veto. Command fallback retains it
-  /// through IMU disturbances while the command remains idle.
+  /// and command fallback both release the anchor on any standstill veto.
   struct Hold {
     bool enable = true;
     double sigma_pos = 0.01;       // m

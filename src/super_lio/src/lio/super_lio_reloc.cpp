@@ -180,6 +180,9 @@ void SuperLIOReLoc::Reset() {
   has_init_pose_ = false;
   cold_start_attempts_ = 0;
   moving_windows_ = 0;
+  wheel_fusion_ = {};
+  motion_state_ = MotionState::Unknown;
+  frame_still_ = false;
   zupt_active_ = false;
   hold_set_ = false;
   verify_left_ = 0;
@@ -260,6 +263,10 @@ static const char* cmdStateName(ROSWrapper::CmdState state) {
 bool SuperLIOReLoc::initWindowStill(int imu_count, const V3& mean_gyro, const V3& mean_acce) {
   const auto& options = data_wrapper_->relocOptions();
   if (!options.still_gate) return true;
+  if (!data_wrapper_->motionTimeline().stationarySince(init_window_start_)) {
+    LOG_EVERY_N(INFO, 10) << "[Reloc] motion during initialization, discarding window";
+    return false;
+  }
   const auto stats = imuStats(imu_count, mean_gyro, mean_acce, init_m2_gyro_, init_m2_acce_);
   // Let the existing gravity check reject a window without usable IMU data.
   if (!stats.valid) return true;
@@ -283,6 +290,7 @@ bool SuperLIOReLoc::initWindowStill(int imu_count, const V3& mean_gyro, const V3
 void SuperLIOReLoc::onMeasure() {
   const auto& options = data_wrapper_->relocOptions();
   frame_still_ = false;
+  motion_state_ = MotionState::Unknown;
   if (!data_wrapper_->localization() || !kf_->init_) {
     zupt_active_ = false;
     hold_set_ = false;
@@ -303,26 +311,30 @@ void SuperLIOReLoc::onMeasure() {
   const auto stats = imuStats(count, mean_gyro, mean_acce, m2_gyro, m2_acce);
   const auto wheel = data_wrapper_->wheelOdomState(measures_.lidar.end_time);
   const auto& w = options.wheel_odom;
-  const bool quiet = imuStill(stats);
-  const auto mode = wheel.fresh ? wheelMode(wheel.linear_still, wheel.still, wheel.confirmed,
-                                            quiet, kf_->GetNavState().v.norm(), w)
-                                : WheelMode::Skip;
-  const auto cmd = wheel.fresh || wheel.future_only ? ROSWrapper::CmdState::kUnknown : data_wrapper_->cmdState();
-  const bool idle = mode == WheelMode::Standstill || cmd == ROSWrapper::CmdState::kIdle;
-  frame_still_ = idle && quiet;
+  const auto cmd = data_wrapper_->cmdState();
+  const auto state = kf_->GetSysState();
+  V3 omega_imu = V3::Zero(), velocity = V3::Zero();
+  double yaw_rate = std::numeric_limits<double>::quiet_NaN();
+  double innovation = std::numeric_limits<double>::quiet_NaN();
+  if (wheel.has_extrinsic && stats.valid) {
+    omega_imu = mean_gyro - state.bg;
+    yaw_rate = (wheel.T_imu_chassis.R_.transpose() * omega_imu).z();
+    if (!wheel.linear_still) velocity = V3(wheel.vx, wheel.vy, 0);
+    innovation = (velocity - kf_->PredictBodyVelocity(wheel.T_imu_chassis, omega_imu)).norm();
+  }
+  const double end = measures_.lidar.end_time;
+  const auto decision = wheel_fusion_.decide(wheel, data_wrapper_->motionTimeline(), end,
+      cmd == ROSWrapper::CmdState::kIdle, imuStill(stats), state.v.norm(), yaw_rate, innovation, options);
+  motion_state_ = decision.state;
+  frame_still_ = motion_state_ == MotionState::Stationary;
   const bool still = options.zupt.enable && frame_still_;
   if (still) {
     kf_->SetZeroVelocityObs(options.zupt.velocity_sigma);
-    if (stats.valid) kf_->SetZeroAccelerationObs(mean_acce, 0.05);
-  } else if ((mode == WheelMode::Drive || mode == WheelMode::Rotate) && wheel.has_extrinsic) {
-    const V3 omega_imu = stats.valid ? V3(mean_gyro - kf_->GetSysState().bg) : V3(V3::Zero());
-    if (mode == WheelMode::Rotate) {
-      kf_->SetBodyVelocityObs(wheel.T_imu_chassis, V3::Zero(), omega_imu,
-                              V3::Constant(w.pure_rot_sigma_v), w.max_innovation);
-    } else {
-      kf_->SetBodyVelocityObs(wheel.T_imu_chassis, V3(wheel.vx, wheel.vy, 0), omega_imu,
-                              V3(w.sigma_vx, w.sigma_vy, w.sigma_vz), w.max_innovation);
-    }
+    kf_->SetZeroAccelerationObs(mean_acce, 0.05);
+  } else if (decision.mode == WheelMode::Drive || decision.mode == WheelMode::Rotate) {
+    V3 sigma(w.sigma_vx, w.sigma_vy, w.sigma_vz);
+    if (decision.mode == WheelMode::Rotate) sigma.setConstant(w.pure_rot_sigma_v);
+    kf_->SetBodyVelocityObs(wheel.T_imu_chassis, velocity, omega_imu, sigma, w.max_innovation);
   }
   if (still != zupt_active_) {
     zupt_active_ = still;
@@ -333,20 +345,17 @@ void SuperLIOReLoc::onMeasure() {
               << ", gyro_mean=" << stats.gyro_mean << " gyro_std=" << stats.gyro_std
               << " rad/s, acc_std=" << stats.acc_std << " m/s^2, |v|=" << v.norm() << " m/s" << RESET;
   }
-  holdPose(idle);
-  // Standing as of this scan: lets the input watchdog ride out a short sensor
-  // dropout (DEGRADED) instead of dropping the pose. The hold anchor covers the
-  // scans the IMU vetoes for ZUPT (arm working) while the robot stays parked.
-  data_wrapper_->setStandstill(zupt_active_ || hold_set_);
+  holdPose();
+  data_wrapper_->setStandstill(zupt_active_ || hold_set_, end);
 }
 
-void SuperLIOReLoc::holdPose(bool idle) {
+void SuperLIOReLoc::holdPose() {
   const auto& hold = data_wrapper_->relocOptions().hold;
   // Only on a verified, tracked pose: holding an unverified one would mask a
   // wrong acceptance. DEGRADED (sensor dropout while standing) keeps the anchor:
   // it is what pins the pose when the data comes back.
   const int loc_state = data_wrapper_->locState();
-  if (!hold.enable || !idle || (loc_state != 2 && loc_state != 3)) {
+  if (!hold.enable || !frame_still_ || (loc_state != 2 && loc_state != 3)) {
     if (hold_set_) {
       LOG(INFO) << YELLOW << " ---> [Hold] released after " << hold_scans_ << " scans; max offset from the anchor "
                 << hold_max_offset_ << " m, " << hold_max_rot_deg_ << " deg" << RESET;
@@ -354,8 +363,6 @@ void SuperLIOReLoc::holdPose(bool idle) {
     hold_set_ = false;
     return;
   }
-  // IMU-vetoed scans (arm, door, someone leaning on it) skip the hold, anchor kept.
-  if (!frame_still_) return;
   const auto state = kf_->GetNavState();
   const scalar offset = (state.p - hold_p_).norm();
   const scalar rot_deg = (hold_R_.inverse() * state.R).log_vee().norm() * 180.0 / M_PI;
@@ -384,8 +391,8 @@ bool SuperLIOReLoc::verifyScan(const NavState& state, std::size_t matched) {
   const auto& verify = data_wrapper_->relocOptions().verify;
   const std::size_t scan_points = ds_undistort_->size();
   const double ratio = scan_points > 0 ? static_cast<double>(matched) / scan_points : 0.0;
-  // Drift only means something while the robot has stood still since acceptance.
-  verify_all_still_ = verify_all_still_ && frame_still_;
+  // Missing or inconsistent data cannot establish motion. Keep the drift guard.
+  if (motion_state_ == MotionState::Moving) verify_check_drift_ = false;
   const double drift = (state.p - verify_anchor_).norm();
   const double speed = state.v.norm();
   verify_min_ratio_ = std::min(verify_min_ratio_, ratio);
@@ -393,15 +400,15 @@ bool SuperLIOReLoc::verifyScan(const NavState& state, std::size_t matched) {
   verify_max_speed_ = std::max(verify_max_speed_, speed);
   LOG(INFO) << " ---> [Verify] scan " << verify.frames - verify_left_ + 1 << "/" << verify.frames << ": match "
             << matched << "/" << scan_points << " (" << ratio << "), drift " << drift << " m"
-            << (verify_all_still_ ? " still" : "") << ", |v| " << speed << " m/s";
+            << (verify_check_drift_ ? " drift checked" : "") << ", |v| " << speed << " m/s";
   const char* reason = ratio < verify.min_match_ratio                          ? "match ratio"
-                       : verify_all_still_ && drift > verify.max_still_drift   ? "drift while still"
+                       : verify_check_drift_ && drift > verify.max_still_drift   ? "drift while still"
                        : speed > verify.max_speed                              ? "speed"
                                                                                : nullptr;
   if (!reason) return true;
   LOG(WARNING) << RED << " ---> [Verify] failed (" << reason << "): match " << ratio << " (min "
                << verify.min_match_ratio << "), drift " << drift << " m (max " << verify.max_still_drift
-               << (verify_all_still_ ? ", still" : ", moving: not checked") << "), |v| " << speed << " m/s (max "
+               << (verify_check_drift_ ? ", checked" : ", moving: not checked") << "), |v| " << speed << " m/s (max "
                << verify.max_speed << "); pose discarded, initializing again" << RESET;
   return false;
 }
@@ -508,7 +515,7 @@ bool SuperLIOReLoc::monitorAlignmentScan() {
     m2_gyro += dg.cwiseProduct(imu.gyr - gyro);
     m2_acc += da.cwiseProduct(imu.acc - acc);
   }
-  return data_wrapper_->lastMotionCommandTime() == alignment_motion_stamp_ &&
+  return data_wrapper_->motionTimeline().stationarySince(init_window_start_) &&
       data_wrapper_->cmdState() != ROSWrapper::CmdState::kMoving &&
       imuStill(imuStats(count, gyro, acc, m2_gyro, m2_acc));
 }
@@ -564,6 +571,7 @@ bool SuperLIOReLoc::kf_init(){
   }
 
   if (!completed) {
+    if (init_frame_count == 0) init_window_start_ = measures_.lidar.start_time;
     CloudPtr point_cloud_pcl = CloudPtr(new PointCloudType());
     for(std::size_t i = 0; i < measures_.lidar.pc->size(); i++){
       auto p = measures_.lidar.pc->points[i];
@@ -645,7 +653,6 @@ bool SuperLIOReLoc::kf_init(){
           pcl::make_shared<PointCloudType>()), g_lidar_imu, manual ? re_init_pose_ : last_good_pose_,
           rot, manual, has_last_good_pose_, cold_start_attempts_, ndt_, genz_, fc_, kiss_};
       alignment_valid_ = true;
-      alignment_motion_stamp_ = data_wrapper_->lastMotionCommandTime();
       alignment_scan_end_ = measures_.lidar.end_time;
       alignment_ = std::async(std::launch::async, &SuperLIOReLoc::alignToMap, std::move(input));
       return false;
@@ -740,7 +747,7 @@ bool SuperLIOReLoc::kf_init(){
     const auto& verify = data_wrapper_->relocOptions().verify;
     verify_left_ = verify.frames;
     verify_anchor_ = state.p;
-    verify_all_still_ = true;
+    verify_check_drift_ = true;
     verify_min_ratio_ = 1.0;
     verify_max_drift_ = verify_max_speed_ = 0.0;
     if (verify_left_ > 0)
@@ -1312,7 +1319,7 @@ void SuperLIOReLoc::Output() {
       }
       if (--verify_left_ > 0) return;
       LOG(INFO) << GREEN << " ---> [Verify] passed: min match " << verify_min_ratio_ << ", max drift "
-                << verify_max_drift_ << " m" << (verify_all_still_ ? " (still)" : " (moving)")
+                << verify_max_drift_ << " m" << (verify_check_drift_ ? " (drift checked)" : " (moving)")
                 << ", max |v| " << verify_max_speed_ << " m/s" << RESET;
     }
     // DEGRADED is left by the input watchdog once this output is out.

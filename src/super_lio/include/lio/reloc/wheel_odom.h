@@ -61,16 +61,78 @@ class WheelHistory {
   std::deque<WheelReading> readings_;
 };
 
+// All stamps here are in the ROS time domain. The watchdog must never be
+// re-armed by a queued scan from before the most recent motion event.
+struct MotionTimeline {
+  double command = -1;
+  double wheel_motion = -1;
+  double wheel_sample = -1;
+
+  void observe(const WheelReading& r, const RelocOptions::WheelOdom& w) {
+    wheel_sample = std::max(wheel_sample, r.stamp);
+    if (!r.still(w)) wheel_motion = std::max(wheel_motion, r.stamp);
+  }
+
+  bool stationarySince(double start) const {
+    return start > std::max(command, wheel_motion);
+  }
+
+  bool wheelRestReady(double stamp, const RelocOptions::WheelOdom& w) const {
+    // Do not count the pre-command part of a stationary sample sequence.
+    return stationarySince(stamp) && (command < 0 || stamp - command >= w.still_hold_sec);
+  }
+
+  bool fallbackReady(double end, const RelocOptions& options) const {
+    const auto& w = options.wheel_odom;
+    return (command < 0 || end - command >= options.still.cmd_hold_sec) &&
+           (wheel_sample < 0 || end - wheel_sample >= w.timeout_sec + w.still_hold_sec);
+  }
+};
+
+struct WheelSample {
+  bool confirmed = false, future_only = false;
+  bool fresh = false, still = false, linear_still = false, has_extrinsic = false;
+  double stamp = -1, vx = 0, vy = 0, wz = 0;
+};
+
+enum class MotionState { Unknown, Stationary, Moving };
 enum class WheelMode { Skip, Standstill, Rotate, Drive };
 
-inline WheelMode wheelMode(bool linear_still, bool still, bool confirmed, bool imu_still,
-                           double predicted_speed, const RelocOptions::WheelOdom& w) {
-  if (!still) return linear_still ? WheelMode::Rotate : WheelMode::Drive;
-  // At rest the zero-velocity innovation is the propagated IMU speed.
-  if (!confirmed || !imu_still || !std::isfinite(predicted_speed) ||
-      predicted_speed > w.still_max_speed ||
-      (w.max_innovation > 0 && predicted_speed > w.max_innovation)) return WheelMode::Skip;
-  return WheelMode::Standstill;
-}
+struct MotionDecision {
+  MotionState state = MotionState::Unknown;
+  WheelMode mode = WheelMode::Skip;
+};
+
+class WheelFusion {
+ public:
+  // yaw_rate is bias corrected and expressed in the chassis frame.
+  MotionDecision decide(const WheelSample& sample, const MotionTimeline& timeline,
+                        double end, bool command_idle, bool imu_still, double speed,
+                        double yaw_rate, double innovation, const RelocOptions& options) {
+    const auto& w = options.wheel_odom;
+    if (!sample.fresh || sample.still) {
+      const bool idle = sample.fresh
+          ? sample.confirmed && timeline.wheelRestReady(sample.stamp, w)
+          : !sample.future_only && command_idle && timeline.fallbackReady(end, options);
+      if (!idle || !imu_still || !std::isfinite(speed) || speed > w.still_max_speed ||
+          (w.max_innovation > 0 && speed > w.max_innovation)) return {};
+      return {MotionState::Stationary, WheelMode::Standstill};
+    }
+
+    if (!sample.has_extrinsic || !std::isfinite(yaw_rate) || !std::isfinite(innovation) ||
+        (w.max_innovation > 0 && innovation > w.max_innovation)) return {};
+    if (sample.linear_still &&
+        (sample.wz * yaw_rate <= 0 || std::abs(yaw_rate) <= w.still_angular_thresh ||
+         std::abs(sample.wz - yaw_rate) > w.max_yaw_error)) return {};
+
+    // A held reading is evidence of motion, not another independent observation.
+    if (sample.stamp <= last_fused_) return {MotionState::Moving, WheelMode::Skip};
+    last_fused_ = sample.stamp;
+    return {MotionState::Moving, sample.linear_still ? WheelMode::Rotate : WheelMode::Drive};
+  }
+
+ private:
+  double last_fused_ = -1;
+};
 
 }  // namespace LI2Sup

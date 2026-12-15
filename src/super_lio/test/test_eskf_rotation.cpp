@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <limits>
 
 #include "lio/ESKF.h"
 #include "lio/reloc/wheel_odom.h"
@@ -143,28 +144,140 @@ TEST(WheelHistory, RequiresDistinctStationarySamplesWithoutGapsOrMotion) {
   EXPECT_FALSE(history.select(1.6, w).confirmed);
 }
 
-TEST(WheelMode, ImuVetoCannotBecomePureRotation) {
-  RelocOptions::WheelOdom w;
-  EXPECT_EQ(wheelMode(true, true, true, false, 0.01, w), WheelMode::Skip);
-  EXPECT_EQ(wheelMode(true, false, false, false, 0.01, w), WheelMode::Rotate);
-  EXPECT_EQ(wheelMode(false, false, false, false, 0.3, w), WheelMode::Drive);
+class WheelFusionTest : public ::testing::Test {
+ protected:
+  RelocOptions options;
+  MotionTimeline timeline;
+  WheelFusion fusion;
+  WheelSample sample;
+  double end = 10;
+  bool idle = true;
+
+  MotionDecision decide(double speed = 0, bool quiet = true, double yaw = 0, double error = 0) {
+    return fusion.decide(sample, timeline, end, idle, quiet, speed, yaw, error, options);
+  }
+  void stationary() {
+    sample.fresh = sample.still = sample.linear_still = sample.confirmed = true;
+    sample.stamp = end;
+  }
+};
+
+TEST_F(WheelFusionTest, ImuVetoCannotBecomePureRotation) {
+  stationary();
+  EXPECT_EQ(decide(0.01, false).state, MotionState::Unknown);
+  sample.still = sample.confirmed = false;
+  sample.has_extrinsic = true;
+  sample.wz = 0.6;
+  EXPECT_EQ(decide(0.01, false, 0.6).mode, WheelMode::Rotate);
 }
 
-TEST(WheelMode, StationaryConstraintsRespectSpeedAndInnovation) {
-  RelocOptions::WheelOdom w;
-  EXPECT_EQ(wheelMode(true, true, false, true, 0, w), WheelMode::Skip);
-  EXPECT_EQ(wheelMode(true, true, true, true, 0.15, w), WheelMode::Skip);
-  EXPECT_EQ(wheelMode(true, true, true, true, 0.01, w), WheelMode::Standstill);
-  w.max_innovation = 0.02;
-  EXPECT_EQ(wheelMode(true, true, true, true, 0.03, w), WheelMode::Skip);
-  w.max_innovation = 0;
-  EXPECT_EQ(wheelMode(true, true, true, true, 0.03, w), WheelMode::Standstill);
-  EXPECT_EQ(wheelMode(true, true, true, true, 0.5, w), WheelMode::Skip);
+TEST_F(WheelFusionTest, StationaryConstraintsRespectSpeedAndInnovation) {
+  stationary();
+  sample.confirmed = false;
+  EXPECT_EQ(decide().state, MotionState::Unknown);
+  sample.confirmed = true;
+  EXPECT_EQ(decide(0.15).mode, WheelMode::Skip);
+  EXPECT_EQ(decide(0.01).mode, WheelMode::Standstill);
+  options.wheel_odom.max_innovation = 0.02;
+  EXPECT_EQ(decide(0.03).mode, WheelMode::Skip);
+  options.wheel_odom.max_innovation = 0;
+  EXPECT_EQ(decide(0.03).mode, WheelMode::Standstill);
+  EXPECT_EQ(decide(0.5).mode, WheelMode::Skip);
+}
+
+TEST_F(WheelFusionTest, TimeoutDoesNotBypassSpeedAndRequiresSettling) {
+  timeline.wheel_sample = 10;
+  end = 10.26;
+  EXPECT_EQ(decide(0.3).mode, WheelMode::Skip);
+  EXPECT_EQ(decide().mode, WheelMode::Skip);
+  end = 10.5;
+  EXPECT_EQ(decide(0.3).mode, WheelMode::Skip);
+  EXPECT_EQ(decide().mode, WheelMode::Standstill);
+  options.wheel_odom.max_innovation = 0.02;
+  EXPECT_EQ(decide(0.03).state, MotionState::Unknown);
+  timeline.command = 10.1;
+  EXPECT_EQ(decide().mode, WheelMode::Skip);
+  end = 11.2;
+  EXPECT_EQ(decide().mode, WheelMode::Standstill);
+  idle = false;
+  EXPECT_EQ(decide().mode, WheelMode::Skip);
+}
+
+TEST_F(WheelFusionTest, StartingCommandInvalidatesOldRestAndQueuedScans) {
+  stationary();
+  EXPECT_EQ(decide().mode, WheelMode::Standstill);
+  timeline.command = 10.05;
+  idle = false;
+  EXPECT_FALSE(timeline.stationarySince(10));
+  EXPECT_EQ(decide(0.06).mode, WheelMode::Skip);
+  sample.stamp = end = 10.1;
+  EXPECT_EQ(decide().mode, WheelMode::Skip);
+  sample.stamp = end = 10.3;
+  EXPECT_EQ(decide().mode, WheelMode::Standstill);
+}
+
+TEST_F(WheelFusionTest, MotionVetoSurvivesReorderingAndLaterIdleWheels) {
+  stationary();
+  const double window_start = 9;
+  EXPECT_TRUE(timeline.stationarySince(window_start));
+  timeline.observe({10.1, {}, 0.2, 0, 0, "base"}, options.wheel_odom);
+  timeline.observe({9.9, {}, 0, 0, -0.3, "base"}, options.wheel_odom);
+  timeline.observe({10.4, {}, 0, 0, 0, "base"}, options.wheel_odom);
+  EXPECT_FALSE(timeline.stationarySince(window_start));  // initialization or async alignment
+  EXPECT_FALSE(timeline.stationarySince(10));            // watchdog processing older scan
+  EXPECT_EQ(decide().state, MotionState::Unknown);
+  EXPECT_TRUE(timeline.stationarySince(10.3));
+}
+
+TEST_F(WheelFusionTest, RotationRequiresMatchingGyroAndValidInnovation) {
+  sample.fresh = sample.linear_still = sample.has_extrinsic = true;
+  sample.stamp = end;
+  sample.wz = 1;
+  for (double yaw : {0., -1., 0.5, std::numeric_limits<double>::quiet_NaN()})
+    EXPECT_EQ(decide(0.2, false, yaw).state, MotionState::Unknown);
+  EXPECT_EQ(decide(0.2, false, 1, 0.6).state, MotionState::Unknown);
+  EXPECT_EQ(decide(0.2, false, 0.95).mode, WheelMode::Rotate);
+  EXPECT_EQ(decide(0.2, false, 0.95).mode, WheelMode::Skip);
+}
+
+TEST_F(WheelFusionTest, MissingOrRejectedEvidenceDoesNotConfirmMotion) {
+  sample.future_only = true;
+  EXPECT_EQ(decide().state, MotionState::Unknown);
+  sample = {};
+  sample.fresh = true;
+  sample.stamp = end;
+  EXPECT_EQ(decide().state, MotionState::Unknown);
+  sample.has_extrinsic = true;
+  EXPECT_EQ(decide(0, false, NAN).state, MotionState::Unknown);
+  EXPECT_EQ(decide(0, false, 0, 0.7).state, MotionState::Unknown);
 }
 
 void NoLidarObservation(const ESKF::KFState&, M6& info, V6& residual) {
   info.setZero();
   residual.setZero();
+}
+
+TEST_F(WheelFusionTest, RepeatedReadingAddsInformationOnlyOnce) {
+  ESKF filter;
+  filter.SetX(SysState(0, SO3(), V3::Zero(), V3::Zero()));
+  filter.SetCov(ESKF::COV::Identity() * 0.0025);
+  sample.fresh = sample.has_extrinsic = true;
+  sample.stamp = 10;
+  sample.vx = 0.4;
+  for (double scan : {10., 10.1, 10.2}) {
+    end = scan;
+    const V3 velocity(sample.vx, 0, 0);
+    const auto error = (velocity - filter.PredictBodyVelocity(SE3(), V3::Zero())).norm();
+    const auto action = decide(filter.GetNavState().v.norm(), true, 0, error);
+    EXPECT_EQ(action.state, MotionState::Moving);
+    if (action.mode == WheelMode::Drive)
+      filter.SetBodyVelocityObs(SE3(), velocity, V3::Zero(), V3::Constant(0.05), 0.5);
+    ASSERT_TRUE(filter.UpdateObserve(NoLidarObservation));
+    EXPECT_NEAR(filter.GetNavState().v.x(), 0.2, 1e-5);
+    EXPECT_NEAR(filter.GetCov()(6, 6), 0.00125, 1e-7);
+  }
+  sample.stamp = end = 10.21;
+  EXPECT_EQ(decide().mode, WheelMode::Drive);
 }
 
 TEST(EskfBodyVelocity, RotatedChassisWithLeverArmConstrainsLateralVelocity) {

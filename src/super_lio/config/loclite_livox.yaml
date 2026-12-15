@@ -98,11 +98,11 @@
     reloc.last_pose.enable: true
     reloc.last_pose.max_delta_trans: 1.0      # m, FC: allowed distance from the last GOOD pose
     reloc.last_pose.max_delta_rot_deg: 15.0   # deg
-    # Fresh wheels override cmd_vel for tracking. IMU motion still vetoes standstill.
+    # Motion commands restart wheel standstill confirmation. IMU motion vetoes rest.
     wheel_odom.enable: true
     wheel_odom.topic: "/wheel_speed"
     wheel_odom.frame_id: "base_link"          # "" uses child_frame_id, then base_link
-    wheel_odom.timeout_sec: 0.25              # after timeout use cmd_vel + IMU
+    wheel_odom.timeout_sec: 0.25              # then wait still_hold_sec before fallback
     wheel_odom.still_linear_thresh: 0.008     # m/s
     wheel_odom.still_angular_thresh: 0.015    # rad/s
     wheel_odom.still_hold_sec: 0.2            # s of consecutive stationary wheel samples
@@ -111,6 +111,7 @@
     wheel_odom.sigma_vy: 0.03                 # lateral std, m/s
     wheel_odom.sigma_vz: 0.05                 # vertical std, m/s
     wheel_odom.pure_rot_sigma_v: 0.01         # m/s
+    wheel_odom.max_yaw_error: 0.15            # rad/s, pure rotation vs chassis gyro
     wheel_odom.max_innovation: 0.5            # m/s, zero disables slip gate
     wheel_odom.use_tf: true
     # T_lidar_chassis when use_tf is false, translation in m and RPY in rad
@@ -120,28 +121,28 @@
     # -> symmetric front overhang 83.2mm, LiDAR 78.9mm from front -> -(83.2 - 78.9) = -0.0043m.
     wheel_odom.base_to_wheel_xyz: [-0.0043, 0.0, 0.0]
     # Command gate for initialization and tracking without fresh wheels.
-    still.cmd_vel_topic: "/cmd_vel"           # twist_mux output; "" = IMU-only init, ZUPT needs wheels
+    still.cmd_vel_topic: "/cmd_vel"           # twist_mux output; "" disables command fallback
     still.cmd_vel_stamped: false              # true for geometry_msgs/TwistStamped
-    still.cmd_hold_sec: 0.3                   # braking / coasting margin
+    still.cmd_hold_sec: 1.0                   # braking / coasting margin
     still.max_gyro_mean: 0.05                 # rad/s (includes bias)
     still.max_gyro_std: 0.03                  # rad/s
     still.max_acc_std: 0.25                   # m/s^2
     # Discard init windows (cold start and /initialpose) that are not still.
-    # A topic without publishers falls back to the IMU check here.
+    # Wheel motion also vetoes initialization when cmd_vel is unavailable.
     reloc.still_gate: true
     # After acceptance, track this many scans before reporting GOOD (nothing is
     # published meanwhile); a failing scan discards the pose and initializes again.
     reloc.verify.frames: 10                   # 0 disables
     reloc.verify.min_match_ratio: 0.3         # matched / downsampled scan points
-    reloc.verify.max_still_drift: 0.15        # m from the accepted pose, while still throughout
+    reloc.verify.max_still_drift: 0.15        # m from accepted pose until motion is confirmed
     reloc.verify.max_speed: 2.0               # m/s
     # Zero-velocity update while tracking: requires idle wheels or fallback command and quiet IMU.
     zupt.enable: true
     zupt.velocity_sigma: 0.005                # m/s
     # Pose hold while tracking and standing: the first still scan's pose is held
     # (ZUPT only holds velocity; parked at the door, the arm and people next to
-    # the sensor still pulled the pose). With fresh wheels, a failed standstill
-    # check releases the anchor. In command fallback an IMU veto skips one scan.
+    # the sensor still pulled the pose). A failed standstill check releases
+    # the anchor, including during command fallback.
     hold.enable: true
     hold.sigma_pos: 0.01                      # m
     hold.sigma_rot_deg: 0.2                   # deg

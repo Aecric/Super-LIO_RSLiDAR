@@ -63,6 +63,7 @@ void ROSWrapper::setupLocalization() {
   w.sigma_vy = declare_parameter("wheel_odom.sigma_vy", w.sigma_vy);
   w.sigma_vz = declare_parameter("wheel_odom.sigma_vz", w.sigma_vz);
   w.pure_rot_sigma_v = declare_parameter("wheel_odom.pure_rot_sigma_v", w.pure_rot_sigma_v);
+  w.max_yaw_error = declare_parameter("wheel_odom.max_yaw_error", w.max_yaw_error);
   w.max_innovation = declare_parameter("wheel_odom.max_innovation", w.max_innovation);
   w.use_tf = declare_parameter("wheel_odom.use_tf", w.use_tf);
   w.lidar_to_base_xyz_rpy = declare_parameter("wheel_odom.lidar_to_base_xyz_rpy", w.lidar_to_base_xyz_rpy);
@@ -78,6 +79,7 @@ void ROSWrapper::setupLocalization() {
       !std::isfinite(w.still_angular_thresh) || w.still_angular_thresh < 0 ||
       !std::isfinite(w.still_hold_sec) || w.still_hold_sec <= 0 ||
       !std::isfinite(w.still_max_speed) || w.still_max_speed <= 0 ||
+      !std::isfinite(w.max_yaw_error) || w.max_yaw_error <= 0 ||
       !valid_sigma(w.sigma_vx) || !valid_sigma(w.sigma_vy) || !valid_sigma(w.sigma_vz) ||
       !valid_sigma(w.pure_rot_sigma_v) || !std::isfinite(static_cast<scalar>(w.max_innovation)) ||
       w.max_innovation < 0 || xyz_rpy.size() != 6 ||
@@ -232,7 +234,7 @@ void ROSWrapper::setupLocalization() {
        m.max_uncommitted_age_sec >= 0 &&
        (!m.pgm.enable || (m.pgm.resolution > 0 && m.pgm.z_min < m.pgm.z_max)));
   if (!map_update_ok || r.cold_start.max_attempts < 0 || !kiss_voxels_ok ||
-      r.still.cmd_hold_sec < 0 || r.still.max_gyro_mean <= 0 || r.still.max_gyro_std <= 0 ||
+      !std::isfinite(r.still.cmd_hold_sec) || r.still.cmd_hold_sec < 0 || r.still.max_gyro_mean <= 0 || r.still.max_gyro_std <= 0 ||
       r.still.max_acc_std <= 0 || r.zupt.velocity_sigma <= 0 || r.verify.frames < 0 ||
       r.hold.sigma_pos <= 0 || r.hold.sigma_rot_deg <= 0 || r.hold.max_offset <= 0 || r.hold.max_rot_deg <= 0 ||
       (r.vehicle.enable && (r.vehicle.cloud_topic.empty() || r.vehicle.box_topic.empty() ||
@@ -314,14 +316,17 @@ void ROSWrapper::setupWheelOdom() {
         const auto& stamp = msg->header.stamp;
         if (!std::isfinite(t.linear.x) || !std::isfinite(t.linear.y) || !std::isfinite(t.angular.z) ||
             stamp.sec < 0 || stamp.nanosec >= 1000000000) return;
-        if (std::hypot(t.linear.x, t.linear.y) > reloc_options_.wheel_odom.still_linear_thresh ||
-            std::abs(t.angular.z) > reloc_options_.wheel_odom.still_angular_thresh) {
-          standstill_ = false;
-        }
-        std::lock_guard lock(wheel_mutex_);
         const double time = rclcpp::Time(stamp).seconds();
-        wheel_history_.add({time > 0 ? time : now().seconds(), std::chrono::steady_clock::now(),
-                            t.linear.x, t.linear.y, t.angular.z, msg->child_frame_id});
+        const auto& cfg = reloc_options_.wheel_odom;
+        const double received = now().seconds();
+        // A corrupt future stamp must not permanently block motion tracking.
+        if (time > received + cfg.timeout_sec) return;
+        WheelReading reading{time > 0 ? time : received, std::chrono::steady_clock::now(),
+                             t.linear.x, t.linear.y, t.angular.z, msg->child_frame_id};
+        std::lock_guard lock(wheel_mutex_);
+        motion_.observe(reading, cfg);
+        if (!reading.still(cfg)) standstill_ = false;
+        wheel_history_.add(reading);
       });
 }
 
@@ -336,6 +341,7 @@ ROSWrapper::WheelOdomSample ROSWrapper::wheelOdomState(std::optional<double> sca
   const auto& sample = *selected.reading;
   const std::chrono::duration<double> age = std::chrono::steady_clock::now() - sample.receive_time;
   if (!scan_end && age.count() > w.timeout_sec) return out;
+  out.stamp = sample.stamp;
   out.confirmed = selected.confirmed;
   out.fresh = true;
   out.vx = sample.vx;
@@ -372,18 +378,18 @@ ROSWrapper::WheelOdomSample ROSWrapper::wheelOdomState(std::optional<double> sca
 void ROSWrapper::setupCmdVel() {
   const auto& still = reloc_options_.still;
   if (still.cmd_vel_topic.empty()) {
-    LOG(WARNING) << YELLOW << " ---> [Still] no still.cmd_vel_topic: init gate uses IMU only, ZUPT needs fresh wheels" << RESET;
+    LOG(WARNING) << YELLOW << " ---> [Still] no still.cmd_vel_topic: command fallback disabled, ZUPT needs fresh wheels" << RESET;
     return;
   }
   // Best effort matches both reliable and best-effort publishers.
   const auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort().durability_volatile();
   // Idle from startup: a robot nobody has commanded yet is standing.
-  last_cmd_motion_ = now().seconds() - still.cmd_hold_sec;
+  motion_.command = -1;
   auto on_cmd = [this](const geometry_msgs::msg::Twist& twist) {
     constexpr double kZero = 1e-3;
     if (std::abs(twist.linear.x) > kZero || std::abs(twist.linear.y) > kZero ||
         std::abs(twist.angular.z) > kZero) {
-      last_cmd_motion_ = now().seconds();
+      motion_.command = now().seconds();
       // The robot may move before the next scan: a dropout from here on is not
       // a standstill, even once this command has expired. Same thread as the
       // watchdog and the scans (single-threaded executor).
@@ -407,8 +413,8 @@ ROSWrapper::CmdState ROSWrapper::cmdState() const {
   // twist_mux goes quiet when idle, so silence counts as zero command; but with
   // nobody on the topic (wrong name, mux down) there is no evidence at all.
   if (publishers == 0) return CmdState::kUnknown;
-  return now().seconds() - last_cmd_motion_ >= reloc_options_.still.cmd_hold_sec ? CmdState::kIdle
-                                                                                 : CmdState::kMoving;
+  return motion_.command < 0 || now().seconds() - motion_.command >= reloc_options_.still.cmd_hold_sec
+      ? CmdState::kIdle : CmdState::kMoving;
 }
 
 void ROSWrapper::setupVehicleCloud() {
@@ -750,7 +756,9 @@ void ROSWrapper::publishLocStatus() {
   // A dropout while standing (ZUPT / pose hold at the last scan, command still
   // idle) cannot move the pose: keep it, DEGRADED, for up to still_dropout_max_.
   const auto wheel = wheelOdomState();
-  const bool motion_idle = wheel.fresh ? wheel.confirmed : !wheel.future_only && cmdState() == CmdState::kIdle;
+  const bool motion_idle = wheel.fresh
+      ? wheel.confirmed && motion_.wheelRestReady(wheel.stamp, reloc_options_.wheel_odom)
+      : !wheel.future_only && cmdState() == CmdState::kIdle;
   const bool ride_out = standstill_ && motion_idle && imu_age >= 0 && lidar_age >= 0 &&
                         std::max(imu_age, lidar_age) <= still_dropout_max_;
   if (!is_active()) loc_state_ = 5;

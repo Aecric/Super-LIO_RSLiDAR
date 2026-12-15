@@ -308,7 +308,9 @@ class LocalizationSmoke(unittest.TestCase):
             # A command source that stays at zero: the robot is standing (ZUPT / hold).
             cmd_pub = node.create_publisher(Twist, '/cmd_vel', 10)
 
-            def spin_for(seconds, feed, until=None, turn_for=0.):
+            wheel_pub = node.create_publisher(Odometry, '/wheel_speed', 10)
+
+            def spin_for(seconds, feed, until=None, turn_for=0., wheel_speed=None):
                 start = time.monotonic()
                 end = start + seconds
                 counter = 0
@@ -320,6 +322,12 @@ class LocalizationSmoke(unittest.TestCase):
                         cmd_pub.publish(twist)
                     elif counter % 10 == 0:
                         cmd_pub.publish(Twist())
+                    if wheel_speed is not None:
+                        wheel = Odometry()
+                        wheel.header.stamp = node.get_clock().now().to_msg()
+                        wheel.child_frame_id = 'base_link'
+                        wheel.twist.twist.linear.x = wheel_speed
+                        wheel_pub.publish(wheel)
                     if feed:
                         stamp = node.get_clock().now().to_msg()
                         imu = Imu()
@@ -351,10 +359,16 @@ class LocalizationSmoke(unittest.TestCase):
                 self.assertAlmostEqual(2 * math.atan2(pose.orientation.z, pose.orientation.w), YAW, delta=.05)
 
             try:
-                spin_for(20, True, until=lambda: 2 in states)
+                # Quiet IMU and idle command must not override moving wheels during init.
+                spin_for(5, False, until=lambda: wheel_pub.get_subscription_count() > 0)
+                self.assertGreater(wheel_pub.get_subscription_count(), 0)
+                spin_for(3, True, wheel_speed=.2)
+                self.assertNotIn(2, states)
+                self.assertIn('motion during initialization', node_log())
+                spin_for(20, True, until=lambda: 2 in states, wheel_speed=0.)
                 self.assertIn(2, states, 'cold start should reach GOOD')
-                spin_for(2, True)   # ZUPT / hold engage
-                self.assertIn('[ZUPT] on', node_log())
+                spin_for(2, True, wheel_speed=0.)
+                self.assertIn('[ZUPT] on: wheels idle', node_log())
 
                 # Short dropout: DEGRADED, never LOST, GOOD again once data is back.
                 mark = len(states)

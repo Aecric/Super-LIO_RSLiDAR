@@ -75,7 +75,7 @@ private:
   std::future<AlignmentResult> alignment_;
   bool alignment_valid_ = false;
   double alignment_scan_end_ = 0;
-  double alignment_motion_stamp_ = 0;
+  double init_window_start_ = 0;
   bool monitorAlignmentScan();
   void finishMapUpdate(bool wait);
   struct MapUpdateResult {
@@ -101,12 +101,12 @@ private:
   static ImuStats imuStats(int count, const BASIC::V3& mean_gyro, const BASIC::V3& mean_acce,
                            const BASIC::V3& m2_gyro, const BASIC::V3& m2_acce);
   bool imuStill(const ImuStats& stats) const;
-  /// Init window: command not moving (unknown falls back to IMU) and IMU still.
+  /// Motion during accumulation or background alignment invalidates the window.
   bool initWindowStill(int imu_count, const BASIC::V3& mean_gyro, const BASIC::V3& mean_acce);
   /// Select standstill or moving wheel observations for this scan.
   void onMeasure() override;
   /// Pose hold for this scan (hold.*): anchor while tracking and still.
-  void holdPose(bool idle);
+  void holdPose();
   /// One scan of the post-acceptance window (reloc.verify); false discards the pose.
   bool verifyScan(const NavState& state, std::size_t matched);
   /// The pose being verified came from the last GOOD pose and failed: forget it.
@@ -147,7 +147,9 @@ private:
   BASIC::V3 init_m2_acce_ = BASIC::V3::Zero();
   int moving_windows_ = 0;
   bool zupt_active_ = false;
-  bool frame_still_ = false;      // current scan: wheels or fallback command idle, IMU still
+  WheelFusion wheel_fusion_;
+  MotionState motion_state_ = MotionState::Unknown;
+  bool frame_still_ = false;
   // Pose hold anchor and how far the scans tried to pull away from it.
   bool hold_set_ = false;
   BASIC::SO3 hold_R_;
@@ -157,7 +159,7 @@ private:
   // Post-acceptance verification window.
   int verify_left_ = 0;
   bool verify_failed_ = false;
-  bool verify_all_still_ = true;
+  bool verify_check_drift_ = true;
   BASIC::V3 verify_anchor_ = BASIC::V3::Zero();
   double verify_min_ratio_ = 1.0, verify_max_drift_ = 0.0, verify_max_speed_ = 0.0;
   // Modeled vehicle in the map and the region its map update may fill: the

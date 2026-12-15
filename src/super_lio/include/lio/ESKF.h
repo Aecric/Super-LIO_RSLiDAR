@@ -58,6 +58,7 @@ public:
 
   using ObsFunc = std::function<void(const KFState& kf_state, BASIC::M6& HT_Vinv_H, BASIC::V6& HT_Vinv_r)>;
   bool UpdateObserve(ObsFunc obs);
+  BASIC::V3 PredictBodyVelocity(const BASIC::SE3& T_imu_chassis, const BASIC::V3& omega_imu) const;
   /// Chassis-origin velocity for the next scan, with bias-corrected gyro held fixed.
   void SetBodyVelocityObs(const BASIC::SE3& T_imu_chassis, const BASIC::V3& v_chassis,
                           const BASIC::V3& omega_imu, const BASIC::V3& sigma_xyz,

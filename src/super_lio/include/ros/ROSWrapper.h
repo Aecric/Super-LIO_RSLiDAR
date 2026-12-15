@@ -84,7 +84,12 @@ public:
   void setESKF(ESKF::Ptr& eskf) { eskf_ = eskf;}
 
   void clear(){
-    { std::lock_guard lock(wheel_mutex_); wheel_history_.clear(); }
+    {
+      std::lock_guard lock(wheel_mutex_);
+      wheel_history_.clear();
+      motion_.wheel_motion = motion_.wheel_sample = -1;
+      standstill_ = false;
+    }
     lidar_buffer_.clear();
     synchronized_lidar_timing_.reset();
     imu_prediction_.clear();
@@ -111,12 +116,12 @@ public:
   /// Tracking reports whether the robot stood still (ZUPT / pose hold) at the
   /// last scan; a sensor dropout that starts then is DEGRADED, not LOST. Any
   /// motion command clears it until the next scan.
-  void setStandstill(bool standstill) { standstill_ = standstill; }
+  void setStandstill(bool still, double scan_end = -1) {
+    standstill_ = still && motion_.stationarySince(scan_end);
+  }
+  const MotionTimeline& motionTimeline() const { return motion_; }
   const RelocOptions& relocOptions() const { return reloc_options_; }
-  struct WheelOdomSample {
-    bool confirmed = false, future_only = false;
-    bool fresh = false, still = false, linear_still = false, has_extrinsic = false;
-    double vx = 0, vy = 0, wz = 0;
+  struct WheelOdomSample : WheelSample {
     BASIC::SE3 T_imu_chassis;
   };
   WheelOdomSample wheelOdomState(std::optional<double> scan_end = std::nullopt) const;
@@ -124,7 +129,6 @@ public:
   /// Commanded velocity (still.cmd_vel_topic): idle = zero for cmd_hold_sec.
   enum class CmdState { kIdle, kMoving, kUnknown };
   CmdState cmdState() const;
-  double lastMotionCommandTime() const { return last_cmd_motion_; }
   /// Vehicle cloud change for the fixed map (vehicle.*): true once per newly
   /// accepted cloud (points filled) and once when it expires (points empty).
   bool takeVehicleUpdate(BASIC::VV3& points, BASIC::scalar& yaw);
@@ -245,7 +249,7 @@ private:
 
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_vel_stamped_sub_;
-  double last_cmd_motion_ = 0;  // node time of the last non-zero command
+  MotionTimeline motion_;  // wheel, command, scan and watchdog callbacks share one executor
   void setupVehicleCloud();
   void tryAcceptVehicle();
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr vehicle_cloud_sub_;

@@ -290,6 +290,10 @@ bool ESKF::Predict(const IMUData& imu) {
 
 
 const int STATE_DIM = 18;
+V3 ESKF::PredictBodyVelocity(const SE3& T_imu_chassis, const V3& omega_imu) const {
+  return T_imu_chassis.R_.transpose() * (R_.R_.transpose() * v_ + omega_imu.cross(T_imu_chassis.t_));
+}
+
 void ESKF::SetBodyVelocityObs(const SE3& T_imu_chassis, const V3& v_chassis, const V3& omega_imu,
                               const V3& sigma_xyz, scalar max_innovation) {
   body_velocity_ = BodyVelocityObs{T_imu_chassis, v_chassis, omega_imu,
@@ -359,7 +363,7 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
       const auto& wheel = *body_velocity_;
       const M3 R_ci = wheel.T_imu_chassis.R_.transpose();
       const V3 v_imu = R_.R_.transpose() * v_;
-      const V3 residual = wheel.velocity - R_ci * (v_imu + wheel.omega.cross(wheel.T_imu_chassis.t_));
+      const V3 residual = wheel.velocity - PredictBodyVelocity(wheel.T_imu_chassis, wheel.omega);
       // Gate against the propagated state once. A rejected scan stays rejected.
       if (iter == 0 && (!residual.allFinite() ||
                         (wheel.max_innovation > 0 && residual.norm() > wheel.max_innovation))) {
