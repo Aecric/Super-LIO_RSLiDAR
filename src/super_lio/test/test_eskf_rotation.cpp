@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "lio/ESKF.h"
+#include "lio/reloc/wheel_odom.h"
 #include "lio/imu_pose_prediction.h"
 
 namespace LI2Sup {
@@ -111,6 +112,152 @@ TEST(EskfRotation, ObservationCorrectionsMaintainOrthonormality) {
     }));
   }
   ExpectRotation(filter.GetDynamicState().R);
+}
+
+TEST(WheelHistory, DelayedScanIgnoresFutureBrakeAndAcceptsReorderedData) {
+  RelocOptions::WheelOdom w;
+  WheelHistory history;
+  history.add({10.10, {}, 0, 0, 0, "base_link"});
+  EXPECT_TRUE(history.select(10.0, w).future_only);
+  EXPECT_FALSE(history.select(10.0, w).reading);
+  history.add({9.98, {}, 0.3, 0, 0, "base_link"});
+  auto scan = history.select(10.0, w);
+  ASSERT_TRUE(scan.reading);
+  EXPECT_DOUBLE_EQ(scan.reading->vx, 0.3);
+  EXPECT_FALSE(history.select(10.1, w).confirmed);
+  EXPECT_FALSE(history.select(10.36, w).reading);
+  history.clear();
+  EXPECT_FALSE(history.select(10.1, w).reading);
+}
+
+TEST(WheelHistory, RequiresDistinctStationarySamplesWithoutGapsOrMotion) {
+  RelocOptions::WheelOdom w;
+  WheelHistory history;
+  history.add({1, {}, 0, 0, 0, "base_link"});
+  EXPECT_FALSE(history.select(1.2, w).confirmed);
+  history.add({1.2, {}, 0, 0, 0, "base_link"});
+  EXPECT_TRUE(history.select(1.2, w).confirmed);
+  history.add({1.1, {}, 0, 0, 0.3, "base_link"});
+  EXPECT_FALSE(history.select(1.2, w).confirmed);
+  history.add({1.6, {}, 0, 0, 0, "base_link"});
+  EXPECT_FALSE(history.select(1.6, w).confirmed);
+}
+
+TEST(WheelMode, ImuVetoCannotBecomePureRotation) {
+  RelocOptions::WheelOdom w;
+  EXPECT_EQ(wheelMode(true, true, true, false, 0.01, w), WheelMode::Skip);
+  EXPECT_EQ(wheelMode(true, false, false, false, 0.01, w), WheelMode::Rotate);
+  EXPECT_EQ(wheelMode(false, false, false, false, 0.3, w), WheelMode::Drive);
+}
+
+TEST(WheelMode, StationaryConstraintsRespectSpeedAndInnovation) {
+  RelocOptions::WheelOdom w;
+  EXPECT_EQ(wheelMode(true, true, false, true, 0, w), WheelMode::Skip);
+  EXPECT_EQ(wheelMode(true, true, true, true, 0.15, w), WheelMode::Skip);
+  EXPECT_EQ(wheelMode(true, true, true, true, 0.01, w), WheelMode::Standstill);
+  w.max_innovation = 0.02;
+  EXPECT_EQ(wheelMode(true, true, true, true, 0.03, w), WheelMode::Skip);
+  w.max_innovation = 0;
+  EXPECT_EQ(wheelMode(true, true, true, true, 0.03, w), WheelMode::Standstill);
+  EXPECT_EQ(wheelMode(true, true, true, true, 0.5, w), WheelMode::Skip);
+}
+
+void NoLidarObservation(const ESKF::KFState&, M6& info, V6& residual) {
+  info.setZero();
+  residual.setZero();
+}
+
+TEST(EskfBodyVelocity, RotatedChassisWithLeverArmConstrainsLateralVelocity) {
+  ESKF filter;
+  const M3 quarter_turn = Eigen::AngleAxis<scalar>(M_PI / 2, V3::UnitZ()).toRotationMatrix();
+  const SE3 extrinsic(quarter_turn, V3(0.2, 0, 0));
+  filter.SetX(SysState(0, SO3(quarter_turn), V3::Zero(), V3(-0.2, 0.15, 0.05)));
+  filter.SetCov(ESKF::COV::Identity());
+  filter.SetBodyVelocityObs(extrinsic, V3(0.5, 0, 0), V3(0, 0, 0.5), V3(0.05, 0.03, 0.05), 0.5);
+  ASSERT_TRUE(filter.UpdateObserve([](const ESKF::KFState&, M6& info, V6& residual) {
+    info = 1e5f * M6::Identity();  // well-constrained LiDAR pose
+    residual.setZero();
+  }));
+  // Two quarter turns put forward along -world X. The lever arm contributes 0.1 m/s.
+  EXPECT_LT((filter.GetSysState().v - V3(-0.4, 0, 0)).norm(), 0.001);
+  const auto cov = filter.GetCov();
+  ASSERT_TRUE(filter.UpdateObserve(NoLidarObservation));
+  EXPECT_TRUE(filter.GetCov().isApprox(cov));  // observation consumed once
+}
+
+TEST(EskfBodyVelocity, PureRotationKeepsChassisOriginStationary) {
+  ESKF filter;
+  filter.SetX(SysState(0, SO3(), V3::Zero(), V3(0.1, 0.05, -0.02)));
+  filter.SetCov(ESKF::COV::Identity());
+  const SE3 extrinsic(SO3(), V3(0.1, 0, 0));
+  const V3 omega(0, 0, 1);
+  filter.SetBodyVelocityObs(extrinsic, V3::Zero(), omega, V3::Constant(0.01), 0.5);
+  ASSERT_TRUE(filter.UpdateObserve(NoLidarObservation));
+  const auto state = filter.GetSysState();
+  EXPECT_LT((state.R.R_.transpose() * state.v + omega.cross(extrinsic.t_)).norm(), 1e-4);
+}
+
+TEST(EskfBodyVelocity, RejectsSlipWithoutAddingInformation) {
+  ESKF filter;
+  const V3 v(0.3, 0, 0);
+  filter.SetX(SysState(0, SO3(), V3::Zero(), v));
+  filter.SetCov(ESKF::COV::Identity());
+  filter.SetBodyVelocityObs(SE3(), V3(5, 0, 0), V3::Zero(), V3::Constant(0.01), 0.5);
+  ASSERT_TRUE(filter.UpdateObserve(NoLidarObservation));
+  EXPECT_TRUE(filter.GetSysState().v.isApprox(v));
+  EXPECT_TRUE(filter.GetCov().isIdentity());
+}
+
+TEST(EskfZupt, StandstillZeroVelocityAndAccelDampsResidualVelocityAndBias) {
+  ESKF::Options options;
+  options.num_iterations_ = 4;
+  options.quit_eps_ = 1e-3;
+  options.gyro_var_ = 0.1;
+  options.acce_var_ = 0.1;
+  options.bias_gyro_var_ = 1e-4;
+  options.bias_acce_var_ = 1e-4;
+
+  const V3 gravity(0.0f, 0.0f, -static_cast<scalar>(g_gravity_norm));
+  // Simulate a stationary robot whose filter entered standstill with a
+  // residual -0.10 m/s velocity and a 0.5 m/s^2 horizontal accel bias error.
+  ESKF filter;
+  filter.SetInitialConditions(options, V3::Zero(), V3(0.0f, 0.5f, 0.0f), 1.0f, gravity);
+  SysState init_state(0.0, SO3(), V3::Zero(), V3(0.0f, -0.10f, 0.0f), V3::Zero(), V3(0.0f, 0.5f, 0.0f));
+  filter.SetX(init_state);
+  filter.SetLastObsTime(0.0);
+
+  const V3 still_acc(0.0f, 0.0f, static_cast<scalar>(g_gravity_norm));
+  double t = 0.0;
+  for (int scan = 1; scan <= 24; ++scan) {
+    const double scan_end = scan * 0.1;
+    filter.SetObsTime(scan_end);
+    for (int step = 0; step < 20; ++step) {
+      t += kImuDt;
+      IMUData imu;
+      imu.secs = t;
+      imu.acc = still_acc;
+      imu.gyr = V3::Zero();
+      filter.Predict(imu);
+    }
+    filter.SetZeroVelocityObs(0.005f);
+    filter.SetZeroAccelerationObs(still_acc, 0.05f);
+    filter.SetPoseObs(SO3(), V3::Zero(), static_cast<scalar>(0.2 * M_PI / 180.0), 0.01f);
+    ASSERT_TRUE(filter.UpdateObserve([](const ESKF::KFState&, M6& info, V6& res) {
+      info.setZero();
+      res.setZero();
+    }));
+
+    if (scan == 5) {
+      EXPECT_LT(filter.GetNavState().v.norm(), 0.02f);
+    }
+  }
+
+  const SysState final_state = filter.GetSysState();
+  const V3 residual_world_acc = final_state.R.R_ * (still_acc - final_state.ba) + filter.GetGravity();
+  EXPECT_LT(final_state.v.norm(), 0.01f);
+  EXPECT_LT(final_state.p.norm(), 0.005f);
+  EXPECT_LT(residual_world_acc.norm(), 0.15f);
+  EXPECT_LT(std::abs(final_state.ba.y()), 0.40f);
 }
 
 }  // namespace

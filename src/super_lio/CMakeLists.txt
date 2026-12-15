@@ -22,6 +22,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(nav2_msgs QUIET)
 find_package(pcl_ros REQUIRED)
 find_package(livox_ros_driver2 REQUIRED)
@@ -92,6 +93,7 @@ target_link_libraries(lio PUBLIC
   ${sensor_msgs_TARGETS}
   ${visualization_msgs_TARGETS}
   ${nav_msgs_TARGETS}
+  tf2_ros::tf2_ros
   ${pcl_ros_TARGETS}
   ${livox_ros_driver2_TARGETS}
   ${super_lio_loop_msgs_TARGETS}

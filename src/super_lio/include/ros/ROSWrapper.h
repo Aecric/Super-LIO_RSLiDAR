@@ -2,7 +2,11 @@
 #ifndef ROSWRAPPER_HPP_
 #define ROSWRAPPER_HPP_
 
+#include <chrono>
+#include "lio/reloc/wheel_odom.h"
 #include <map>
+#include <mutex>
+#include <optional>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
@@ -23,6 +27,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/callback_group.hpp>
 #include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
 #include <sensor_msgs/msg/imu.hpp>
@@ -78,6 +84,7 @@ public:
   void setESKF(ESKF::Ptr& eskf) { eskf_ = eskf;}
 
   void clear(){
+    { std::lock_guard lock(wheel_mutex_); wheel_history_.clear(); }
     lidar_buffer_.clear();
     synchronized_lidar_timing_.reset();
     imu_prediction_.clear();
@@ -106,6 +113,14 @@ public:
   /// motion command clears it until the next scan.
   void setStandstill(bool standstill) { standstill_ = standstill; }
   const RelocOptions& relocOptions() const { return reloc_options_; }
+  struct WheelOdomSample {
+    bool confirmed = false, future_only = false;
+    bool fresh = false, still = false, linear_still = false, has_extrinsic = false;
+    double vx = 0, vy = 0, wz = 0;
+    BASIC::SE3 T_imu_chassis;
+  };
+  WheelOdomSample wheelOdomState(std::optional<double> scan_end = std::nullopt) const;
+
   /// Commanded velocity (still.cmd_vel_topic): idle = zero for cmd_hold_sec.
   enum class CmdState { kIdle, kMoving, kUnknown };
   CmdState cmdState() const;
@@ -191,6 +206,7 @@ private:
 
   void setupLocalization();
   void setupCmdVel();
+  void setupWheelOdom();
   void publishLocalization(const NavState& state);
   void publishImuPrediction(bool corrected);
   ImuPosePrediction imu_prediction_;
@@ -219,6 +235,14 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_pub_;
   rclcpp::TimerBase::SharedPtr loc_status_timer_, global_map_timer_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr init_pose_sub_;
+  mutable std::mutex wheel_mutex_;
+  WheelHistory wheel_history_;
+  mutable std::string wheel_cached_frame_;
+  mutable BASIC::SE3 wheel_lidar_chassis_;
+  std::unique_ptr<tf2_ros::Buffer> wheel_tf_buffer_;
+  std::unique_ptr<tf2_ros::TransformListener> wheel_tf_listener_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr wheel_sub_;
+
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_vel_stamped_sub_;
   double last_cmd_motion_ = 0;  // node time of the last non-zero command

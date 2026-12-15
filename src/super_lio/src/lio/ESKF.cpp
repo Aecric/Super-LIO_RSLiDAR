@@ -290,6 +290,12 @@ bool ESKF::Predict(const IMUData& imu) {
 
 
 const int STATE_DIM = 18;
+void ESKF::SetBodyVelocityObs(const SE3& T_imu_chassis, const V3& v_chassis, const V3& omega_imu,
+                              const V3& sigma_xyz, scalar max_innovation) {
+  body_velocity_ = BodyVelocityObs{T_imu_chassis, v_chassis, omega_imu,
+                                   sigma_xyz.cwiseAbs2().cwiseInverse(), max_innovation};
+}
+
 bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
   // propagated state
   SO3 R_pred = R_;
@@ -349,6 +355,36 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
       HTRH.template block<3,3>(6,6) += zupt_info_ * M3::Identity();
       b.template segment<3>(6) -= zupt_info_ * v_;
     }
+    if (body_velocity_) {
+      const auto& wheel = *body_velocity_;
+      const M3 R_ci = wheel.T_imu_chassis.R_.transpose();
+      const V3 v_imu = R_.R_.transpose() * v_;
+      const V3 residual = wheel.velocity - R_ci * (v_imu + wheel.omega.cross(wheel.T_imu_chassis.t_));
+      // Gate against the propagated state once. A rejected scan stays rejected.
+      if (iter == 0 && (!residual.allFinite() ||
+                        (wheel.max_innovation > 0 && residual.norm() > wheel.max_innovation))) {
+        body_velocity_.reset();
+      } else {
+        Eigen::Matrix<scalar, 3, 18> H = Eigen::Matrix<scalar, 3, 18>::Zero();
+        H.block<3, 3>(0, 0) = R_ci * SO3::hat(v_imu);
+        H.block<3, 3>(0, 6) = R_ci * R_.R_.transpose();
+        const Eigen::Matrix<scalar, 18, 3> HtW = H.transpose() * wheel.info.asDiagonal();
+        HTRH.noalias() += HtW * H;
+        b.noalias() += HtW * residual;
+      }
+    }
+    // Stationary zero-acceleration: z = 0, h(x) = R*(imu_scale*mean_acc - ba) + g.
+    // Clears transient ba / roll-pitch errors that otherwise keep driving v_ under ZUPT.
+    if (zacc_info_ > 0) {
+      const V3 a_b = imu_scale_ * zacc_mean_acc_ - ba_;
+      const V3 a_w = R_.R_ * a_b + g_;
+      Eigen::Matrix<scalar, 3, 18> H_a = Eigen::Matrix<scalar, 3, 18>::Zero();
+      H_a.template block<3,3>(0, 0) = -R_.R_ * SO3::hat(a_b);
+      H_a.template block<3,3>(0, 12) = -R_.R_;
+      H_a.template block<3,3>(0, 15) = M3::Identity();
+      HTRH.noalias() += zacc_info_ * (H_a.transpose() * H_a);
+      b.noalias() -= zacc_info_ * (H_a.transpose() * a_w);
+    }
     // Pose hold: z = anchor, R perturbed on the right (Update), so the rotation
     // residual is Log(R^T R_anchor) and the position residual p_anchor - p.
     if (hold_info_pos_ > 0) {
@@ -387,7 +423,9 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
   P_ = 0.5 * (P_ + P_.transpose());
 
   dx_.setZero();
+  body_velocity_.reset();
   zupt_info_ = 0;
+  zacc_info_ = 0;
   hold_info_rot_ = hold_info_pos_ = 0;
 
   last_obs_time_ = current_obs_time_;

@@ -301,32 +301,52 @@ void SuperLIOReLoc::onMeasure() {
     m2_acce += d_acce.cwiseProduct(imu.acc - mean_acce);
   }
   const auto stats = imuStats(count, mean_gyro, mean_acce, m2_gyro, m2_acce);
-  // Unlike the init gate, ZUPT never runs on IMU alone: it needs an idle command.
-  const auto cmd = data_wrapper_->cmdState();
-  frame_still_ = cmd == ROSWrapper::CmdState::kIdle && imuStill(stats);
+  const auto wheel = data_wrapper_->wheelOdomState(measures_.lidar.end_time);
+  const auto& w = options.wheel_odom;
+  const bool quiet = imuStill(stats);
+  const auto mode = wheel.fresh ? wheelMode(wheel.linear_still, wheel.still, wheel.confirmed,
+                                            quiet, kf_->GetNavState().v.norm(), w)
+                                : WheelMode::Skip;
+  const auto cmd = wheel.fresh || wheel.future_only ? ROSWrapper::CmdState::kUnknown : data_wrapper_->cmdState();
+  const bool idle = mode == WheelMode::Standstill || cmd == ROSWrapper::CmdState::kIdle;
+  frame_still_ = idle && quiet;
   const bool still = options.zupt.enable && frame_still_;
-  if (still) kf_->SetZeroVelocityObs(options.zupt.velocity_sigma);
+  if (still) {
+    kf_->SetZeroVelocityObs(options.zupt.velocity_sigma);
+    if (stats.valid) kf_->SetZeroAccelerationObs(mean_acce, 0.05);
+  } else if ((mode == WheelMode::Drive || mode == WheelMode::Rotate) && wheel.has_extrinsic) {
+    const V3 omega_imu = stats.valid ? V3(mean_gyro - kf_->GetSysState().bg) : V3(V3::Zero());
+    if (mode == WheelMode::Rotate) {
+      kf_->SetBodyVelocityObs(wheel.T_imu_chassis, V3::Zero(), omega_imu,
+                              V3::Constant(w.pure_rot_sigma_v), w.max_innovation);
+    } else {
+      kf_->SetBodyVelocityObs(wheel.T_imu_chassis, V3(wheel.vx, wheel.vy, 0), omega_imu,
+                              V3(w.sigma_vx, w.sigma_vy, w.sigma_vz), w.max_innovation);
+    }
+  }
   if (still != zupt_active_) {
     zupt_active_ = still;
     const auto v = kf_->GetNavState().v;
-    LOG(INFO) << (still ? GREEN : YELLOW) << " ---> [ZUPT] " << (still ? "on" : "off") << ": cmd "
-              << cmdStateName(cmd) << ", gyro_mean=" << stats.gyro_mean << " gyro_std=" << stats.gyro_std
+    LOG(INFO) << (still ? GREEN : YELLOW) << " ---> [ZUPT] " << (still ? "on" : "off")
+              << (wheel.fresh ? ": wheels " : ": cmd ")
+              << (wheel.fresh ? (wheel.still ? "idle" : "moving") : cmdStateName(cmd))
+              << ", gyro_mean=" << stats.gyro_mean << " gyro_std=" << stats.gyro_std
               << " rad/s, acc_std=" << stats.acc_std << " m/s^2, |v|=" << v.norm() << " m/s" << RESET;
   }
-  holdPose(cmd == ROSWrapper::CmdState::kIdle);
+  holdPose(idle);
   // Standing as of this scan: lets the input watchdog ride out a short sensor
   // dropout (DEGRADED) instead of dropping the pose. The hold anchor covers the
   // scans the IMU vetoes for ZUPT (arm working) while the robot stays parked.
   data_wrapper_->setStandstill(zupt_active_ || hold_set_);
 }
 
-void SuperLIOReLoc::holdPose(bool cmd_idle) {
+void SuperLIOReLoc::holdPose(bool idle) {
   const auto& hold = data_wrapper_->relocOptions().hold;
   // Only on a verified, tracked pose: holding an unverified one would mask a
   // wrong acceptance. DEGRADED (sensor dropout while standing) keeps the anchor:
   // it is what pins the pose when the data comes back.
   const int loc_state = data_wrapper_->locState();
-  if (!hold.enable || !cmd_idle || (loc_state != 2 && loc_state != 3)) {
+  if (!hold.enable || !idle || (loc_state != 2 && loc_state != 3)) {
     if (hold_set_) {
       LOG(INFO) << YELLOW << " ---> [Hold] released after " << hold_scans_ << " scans; max offset from the anchor "
                 << hold_max_offset_ << " m, " << hold_max_rot_deg_ << " deg" << RESET;
@@ -930,12 +950,15 @@ void SuperLIOReLoc::updateVehicleLayer() {
   // scan (UpdateMap runs ahead of Output()'s LOST transition).
   if (!collecting || data_wrapper_->locState() != 2 || verify_left_ > 0 || frame_still_) return;
   const auto nav = kf_->GetNavState();
-  if (!nav.p.allFinite() || !nav.R.R_.allFinite()) return;
+  const auto& verify = data_wrapper_->relocOptions().verify;
+  if (!nav.p.allFinite() || !nav.R.R_.allFinite() || !nav.v.allFinite() || nav.v.norm() > verify.max_speed) return;
   std::size_t matched = 0;
   for (std::size_t i = 0; i < effect_knn_num_; ++i) {
     if (effect_mask_[effect_knn_idxs_[i]]) ++matched;
   }
-  if (matched < 10) return;
+  const std::size_t scan_points = ds_undistort_->size();
+  const double match_ratio = scan_points > 0 ? static_cast<double>(matched) / scan_points : 0.0;
+  if (matched < 10 || match_ratio < verify.min_match_ratio) return;
 
   const SE3 pose(nav.R, nav.p);
   const V3 lever_arm = g_lidar_imu.t_;

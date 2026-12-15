@@ -177,7 +177,6 @@ void SuperLIO::process(){
   if(!data_wrapper_->sync_measure(measures_)){
     return;
   }
-  onMeasure();
   (this->*state_fn_)();
 }
 
@@ -287,6 +286,7 @@ void SuperLIO::stateProcess(){
     return mark();
   };
   const auto deskew = run(&SuperLIO::Propagation_Undistort, "[Undistort]");
+  onMeasure();
   const auto sample = run(&SuperLIO::DownSample, "[DownSample]");
   const auto observe = run(&SuperLIO::Observe, "[Observe]");
   const auto map = run(&SuperLIO::UpdateMap, "[UpdateMap]");

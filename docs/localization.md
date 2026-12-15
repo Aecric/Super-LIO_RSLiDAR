@@ -78,7 +78,7 @@ ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
 | 0 | 未初始化 | 未使用 | — |
 | 1 | INIT | 收到 `/initialpose` 或冷启动开始累积点云，正在配准；配准通过后在验证窗口（`reloc.verify.frames` 帧）内仍保持 1 | 不发布 odom / path / TF |
 | 2 | GOOD | 初始化配准与验证窗口均已通过，且当前帧有效匹配 ≥ 10 点、状态有限、IMU 和雷达未超时 | 发布 odom / path / TF，`fps`、`in_map=1` 有效 |
-| 3 | DEGRADED | 处于 GOOD 且静止（ZUPT 或姿态保持生效、指令为零）时 IMU / 雷达超时：位姿保持不变，不复位滤波器 | 无新数据故不发布新位姿，`in_map=1` |
+| 3 | DEGRADED | 处于 GOOD 且静止（ZUPT 或姿态保持生效，轮速确认静止或回退指令空闲）时 IMU / 雷达超时：位姿保持不变，不复位滤波器 | 无新数据故不发布新位姿，`in_map=1` |
 | 4 | LOST | 跟踪中有效匹配 < 10 点或状态非有限；或处于 GOOD 且非静止时 IMU / 雷达超时（默认 1 / 2 秒）；或 DEGRADED 期间收到运动指令、断流超过 `runtime.still_dropout_max_sec`（默认 5 秒） | 停止发布新位姿 |
 | 5 | WAIT_FOR_INITIALPOSE | 节点启动初值、重置后、冷启动达到 `reloc.cold_start.max_attempts` 仍失败、或节点被 `set_active` 停用 | 不发布位姿 |
 
@@ -110,6 +110,14 @@ ros2 launch super_lio loclite.launch.py map_path:=/path/to/map_dir use_sim_time:
 # 另一个终端；初始化时保持对应 bag 段静止，冷启动自动进行，也可发送 /initialpose
 ros2 bag play /path/to/bag --clock
 ```
+
+车辆层采集期间，`/driverseat_in_done` 为真时停止并保留，为假时停止并清除本次临时层。没有正在进行的采集时忽略完成消息。车速超过 `reloc.verify.max_speed` 或匹配率低于 `reloc.verify.min_match_ratio` 的扫描不写入车辆层。
+
+## 轮速融合
+
+跟踪时默认订阅 `/wheel_speed`（`nav_msgs/msg/Odometry`），使用驱动轴中心在底盘坐标系下的平面速度和偏航角速度。请核对 `wheel_odom.frame_id`、雷达到底盘的静态 TF 和 `base_to_wheel_xyz`。没有 TF 时仍可判断静止，但会跳过运动速度融合。
+
+轮速和雷达应使用同一时钟。扫描使用不晚于帧末的最近轮速，允许最大间隔 0.25 秒，零时间戳按节点接收时间处理。正常超时回退到指令和 IMU。轮速连续静止至少 `still_hold_sec`（0.2 秒）、IMU 平稳且预测速度不超过 `still_max_speed`（0.08 m/s）和启用的 `max_innovation` 时，才允许零速、零加速度和位姿保持。轮速静止但 IMU 否决时跳过该帧轮速约束。只有线速度接近零且角速度超过阈值时才使用纯旋转模型。
 
 ## TF
 

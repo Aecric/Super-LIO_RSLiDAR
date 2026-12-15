@@ -50,6 +50,42 @@ void ROSWrapper::setupLocalization() {
   auto& r = reloc_options_;
   r.cold_start.enable = declare_parameter<bool>("reloc.cold_start.enable", r.cold_start.enable);
   r.cold_start.max_attempts = declare_parameter<int>("reloc.cold_start.max_attempts", r.cold_start.max_attempts);
+  auto& w = r.wheel_odom;
+  w.enable = declare_parameter("wheel_odom.enable", w.enable);
+  w.topic = declare_parameter("wheel_odom.topic", w.topic);
+  w.frame_id = declare_parameter("wheel_odom.frame_id", w.frame_id);
+  w.timeout_sec = declare_parameter("wheel_odom.timeout_sec", w.timeout_sec);
+  w.still_linear_thresh = declare_parameter("wheel_odom.still_linear_thresh", w.still_linear_thresh);
+  w.still_angular_thresh = declare_parameter("wheel_odom.still_angular_thresh", w.still_angular_thresh);
+  w.still_hold_sec = declare_parameter("wheel_odom.still_hold_sec", w.still_hold_sec);
+  w.still_max_speed = declare_parameter("wheel_odom.still_max_speed", w.still_max_speed);
+  w.sigma_vx = declare_parameter("wheel_odom.sigma_vx", w.sigma_vx);
+  w.sigma_vy = declare_parameter("wheel_odom.sigma_vy", w.sigma_vy);
+  w.sigma_vz = declare_parameter("wheel_odom.sigma_vz", w.sigma_vz);
+  w.pure_rot_sigma_v = declare_parameter("wheel_odom.pure_rot_sigma_v", w.pure_rot_sigma_v);
+  w.max_innovation = declare_parameter("wheel_odom.max_innovation", w.max_innovation);
+  w.use_tf = declare_parameter("wheel_odom.use_tf", w.use_tf);
+  w.lidar_to_base_xyz_rpy = declare_parameter("wheel_odom.lidar_to_base_xyz_rpy", w.lidar_to_base_xyz_rpy);
+  w.base_to_wheel_xyz = declare_parameter("wheel_odom.base_to_wheel_xyz", w.base_to_wheel_xyz);
+  const auto valid_sigma = [](scalar v) {
+    return v > 0 && std::isnormal(v * v) && std::isnormal(1 / (v * v));
+  };
+  const auto& xyz_rpy = w.lidar_to_base_xyz_rpy;
+  if ((w.enable && w.topic.empty()) ||
+      (!w.frame_id.empty() && (w.frame_id.front() == '/' || w.frame_id.find_first_of(" \t\r\n") != std::string::npos)) ||
+      !std::isfinite(w.timeout_sec) || w.timeout_sec <= 0 ||
+      !std::isfinite(w.still_linear_thresh) || w.still_linear_thresh < 0 ||
+      !std::isfinite(w.still_angular_thresh) || w.still_angular_thresh < 0 ||
+      !std::isfinite(w.still_hold_sec) || w.still_hold_sec <= 0 ||
+      !std::isfinite(w.still_max_speed) || w.still_max_speed <= 0 ||
+      !valid_sigma(w.sigma_vx) || !valid_sigma(w.sigma_vy) || !valid_sigma(w.sigma_vz) ||
+      !valid_sigma(w.pure_rot_sigma_v) || !std::isfinite(static_cast<scalar>(w.max_innovation)) ||
+      w.max_innovation < 0 || xyz_rpy.size() != 6 ||
+      !std::all_of(xyz_rpy.begin(), xyz_rpy.end(), [](scalar v) { return std::isfinite(v); }) ||
+      w.base_to_wheel_xyz.size() != 3 ||
+      !std::all_of(w.base_to_wheel_xyz.begin(), w.base_to_wheel_xyz.end(),
+                   [](scalar v) { return std::isfinite(v); }))
+    throw std::runtime_error("Invalid wheel_odom parameters");
   r.still.cmd_vel_topic = declare_parameter<std::string>("still.cmd_vel_topic", r.still.cmd_vel_topic);
   r.still.cmd_vel_stamped = declare_parameter<bool>("still.cmd_vel_stamped", r.still.cmd_vel_stamped);
   r.still.cmd_hold_sec = declare_parameter<double>("still.cmd_hold_sec", r.still.cmd_hold_sec);
@@ -253,13 +289,90 @@ void ROSWrapper::setupLocalization() {
 #endif
   loc_status_timer_ = create_wall_timer(std::chrono::milliseconds(200), [this]() { publishLocStatus(); });
   setupCmdVel();
+  setupWheelOdom();
   setupVehicleCloud();
+}
+
+void ROSWrapper::setupWheelOdom() {
+  const auto& w = reloc_options_.wheel_odom;
+  if (!w.enable) return;
+  if (w.use_tf) {
+    wheel_tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
+    wheel_tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*wheel_tf_buffer_);
+  } else {
+    const auto& a = w.lidar_to_base_xyz_rpy;
+    const M3 R = (Eigen::AngleAxis<scalar>(a[5], V3::UnitZ()) *
+                  Eigen::AngleAxis<scalar>(a[4], V3::UnitY()) *
+                  Eigen::AngleAxis<scalar>(a[3], V3::UnitX())).toRotationMatrix();
+    wheel_lidar_chassis_ = SE3(R, V3(a[0], a[1], a[2]));
+  }
+
+  using Odom = nav_msgs::msg::Odometry;
+  wheel_sub_ = create_subscription<Odom>(
+      w.topic, rclcpp::QoS(rclcpp::KeepLast(10)).best_effort(), [this](Odom::ConstSharedPtr msg) {
+        const auto& t = msg->twist.twist;
+        const auto& stamp = msg->header.stamp;
+        if (!std::isfinite(t.linear.x) || !std::isfinite(t.linear.y) || !std::isfinite(t.angular.z) ||
+            stamp.sec < 0 || stamp.nanosec >= 1000000000) return;
+        if (std::hypot(t.linear.x, t.linear.y) > reloc_options_.wheel_odom.still_linear_thresh ||
+            std::abs(t.angular.z) > reloc_options_.wheel_odom.still_angular_thresh) {
+          standstill_ = false;
+        }
+        std::lock_guard lock(wheel_mutex_);
+        const double time = rclcpp::Time(stamp).seconds();
+        wheel_history_.add({time > 0 ? time : now().seconds(), std::chrono::steady_clock::now(),
+                            t.linear.x, t.linear.y, t.angular.z, msg->child_frame_id});
+      });
+}
+
+ROSWrapper::WheelOdomSample ROSWrapper::wheelOdomState(std::optional<double> scan_end) const {
+  WheelOdomSample out;
+  const auto& w = reloc_options_.wheel_odom;
+  if (!w.enable) return out;
+  std::lock_guard lock(wheel_mutex_);
+  const auto selected = wheel_history_.select(scan_end ? *scan_end : now().seconds(), w);
+  out.future_only = selected.future_only;
+  if (!selected.reading) return out;
+  const auto& sample = *selected.reading;
+  const std::chrono::duration<double> age = std::chrono::steady_clock::now() - sample.receive_time;
+  if (!scan_end && age.count() > w.timeout_sec) return out;
+  out.confirmed = selected.confirmed;
+  out.fresh = true;
+  out.vx = sample.vx;
+  out.vy = sample.vy;
+  out.wz = sample.wz;
+  out.linear_still = sample.linearStill(w);
+  out.still = sample.still(w);
+  if (!scan_end || out.still) return out;
+
+  if (w.use_tf) {
+    std::string frame = w.frame_id.empty() ? sample.child_frame_id : w.frame_id;
+    if (frame.empty()) frame = "base_link";
+    if (frame != wheel_cached_frame_) {
+      try {
+        const auto tf = wheel_tf_buffer_->lookupTransform(loc_lidar_frame_, frame, tf2::TimePointZero);
+        const auto& q = tf.transform.rotation;
+        const auto& t = tf.transform.translation;
+        wheel_lidar_chassis_ = SE3(Quat(q.w, q.x, q.y, q.z).normalized(), V3(t.x, t.y, t.z));
+        wheel_cached_frame_ = frame;
+      } catch (const tf2::TransformException& e) {
+        LOG_FIRST_N(WARNING, 1) << "[Wheel] Waiting for " << loc_lidar_frame_ << " <- " << frame
+                                << ", skipping chassis velocity fusion: " << e.what();
+        return out;
+      }
+    }
+  }
+  const SE3 base_to_wheel(SO3(),
+                          V3(w.base_to_wheel_xyz[0], w.base_to_wheel_xyz[1], w.base_to_wheel_xyz[2]));
+  out.T_imu_chassis = g_lidar_imu * wheel_lidar_chassis_ * base_to_wheel;
+  out.has_extrinsic = true;
+  return out;
 }
 
 void ROSWrapper::setupCmdVel() {
   const auto& still = reloc_options_.still;
   if (still.cmd_vel_topic.empty()) {
-    LOG(WARNING) << YELLOW << " ---> [Still] no still.cmd_vel_topic: init gate uses IMU only, ZUPT off" << RESET;
+    LOG(WARNING) << YELLOW << " ---> [Still] no still.cmd_vel_topic: init gate uses IMU only, ZUPT needs fresh wheels" << RESET;
     return;
   }
   // Best effort matches both reliable and best-effort publishers.
@@ -335,10 +448,18 @@ void ROSWrapper::setupVehicleCloud() {
         vehicle_layer_clear_ = true;
         vehicle_collecting_ = true;
       }));
+  // Stop collecting on any /driverseat_in_done completion; if docking failed
+  // (false), also drop the partial layer so aborted/drifting scans do not
+  // pollute ivox during retract and retry.
   vehicle_stop_sub_ = create_subscription<std_msgs::msg::Bool>(
-      update.stop_topic, command_qos, on_command(update.stop_topic.c_str(), [this]() {
+      update.stop_topic, command_qos,
+      [this, name = update.stop_topic](std_msgs::msg::Bool::ConstSharedPtr msg) {
+        if (!vehicle_collecting_) return;
         vehicle_collecting_ = false;
-      }));
+        if (!msg->data) vehicle_layer_clear_ = true;
+        LOG(INFO) << GREEN << " ---> [Vehicle] " << name << ": map update stopped"
+                  << (msg->data ? "" : " (aborted, layer cleared)") << RESET;
+      });
   vehicle_layer_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
       "hikari_loc/vehicle_layer", rclcpp::QoS(1).reliable().transient_local());
   vehicle_clear_sub_ = create_subscription<std_msgs::msg::Bool>(
@@ -628,7 +749,9 @@ void ROSWrapper::publishLocStatus() {
   const bool timed_out = imu_age < 0 || lidar_age < 0 || imu_age > imu_timeout_ || lidar_age > lidar_timeout_;
   // A dropout while standing (ZUPT / pose hold at the last scan, command still
   // idle) cannot move the pose: keep it, DEGRADED, for up to still_dropout_max_.
-  const bool ride_out = standstill_ && cmdState() == CmdState::kIdle && imu_age >= 0 && lidar_age >= 0 &&
+  const auto wheel = wheelOdomState();
+  const bool motion_idle = wheel.fresh ? wheel.confirmed : !wheel.future_only && cmdState() == CmdState::kIdle;
+  const bool ride_out = standstill_ && motion_idle && imu_age >= 0 && lidar_age >= 0 &&
                         std::max(imu_age, lidar_age) <= still_dropout_max_;
   if (!is_active()) loc_state_ = 5;
   else if (loc_state_ == 2 && timed_out && ride_out) {

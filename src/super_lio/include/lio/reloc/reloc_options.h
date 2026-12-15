@@ -25,18 +25,32 @@ struct RelocOptions {
     int max_attempts = 0;
   } cold_start;
 
-  /// Standstill detection (params still.*), shared by the init gate and ZUPT.
-  /// Still = the commanded velocity has been zero for cmd_hold_sec AND the IMU
-  /// stats are within limits. The robot only moves when commanded, so cmd_vel is
-  /// the primary signal; the loose IMU limits only veto uncommanded motion
-  /// (pushed, bumped). IMU alone cannot tell smooth constant-velocity driving
-  /// from standing still on a quiet chassis.
+  struct WheelOdom {
+    bool enable = true;
+    std::string topic = "/wheel_speed";
+    std::string frame_id = "base_link";
+    double timeout_sec = 0.25;
+    double still_linear_thresh = 0.008;   // m/s
+    double still_angular_thresh = 0.015;  // rad/s
+    double still_hold_sec = 0.2;
+    double still_max_speed = 0.08;
+    double sigma_vx = 0.05, sigma_vy = 0.03, sigma_vz = 0.05;
+    double pure_rot_sigma_v = 0.01;
+    double max_innovation = 0.5;  // m/s, zero disables gating
+    bool use_tf = true;
+    std::vector<double> lidar_to_base_xyz_rpy{0, 0, 0, 0, 0, 0};  // m, rad
+    // Offset [x, y, z] (m) in base_link from base_link origin to chassis rotation center.
+    std::vector<double> base_to_wheel_xyz{0, 0, 0};
+  } wheel_odom;
+
+  /// Tracking uses fresh wheel speeds or falls back to commanded velocity.
+  /// IMU limits veto standstill in either case. Initialization uses cmd_vel and IMU.
   struct Still {
     // Final command to the chassis (twist_mux output). Empty: no command
-    // source, the init gate falls back to the IMU check and ZUPT is off.
+    // source, the init gate uses IMU only and ZUPT requires fresh wheels.
     std::string cmd_vel_topic = "/cmd_vel";
     bool cmd_vel_stamped = false;  // geometry_msgs/TwistStamped instead of Twist
-    double cmd_hold_sec = 1.0;     // braking / coasting margin after the last non-zero command
+    double cmd_hold_sec = 0.3;     // braking / coasting margin after the last non-zero command
     double max_gyro_mean = 0.05;   // rad/s, includes the gyro bias
     double max_gyro_std = 0.03;    // rad/s, norm of per-axis std
     double max_acc_std = 0.25;     // m/s^2, norm of per-axis std
@@ -63,15 +77,15 @@ struct RelocOptions {
   /// velocity noise into position drift while the robot stands.
   struct Zupt {
     bool enable = true;
-    double velocity_sigma = 0.02;  // m/s, std of the zero-velocity observation
+    double velocity_sigma = 0.005;  // m/s, std of the zero-velocity observation
   } zupt;
 
   /// Pose hold while tracking and standing (params hold.*): the pose of the
   /// first still scan is held by a strong pose observation. Unmapped things
   /// moving right next to the sensor while parked (the arm in the door, people)
-  /// otherwise pull the pose, which ZUPT (velocity only) cannot stop. Scans the
-  /// IMU vetoes (arm, door) skip the hold but keep the anchor; any command
-  /// releases it.
+  /// otherwise pull the pose, which ZUPT (velocity only) cannot stop. Wheel mode
+  /// releases the anchor on any standstill veto. Command fallback retains it
+  /// through IMU disturbances while the command remains idle.
   struct Hold {
     bool enable = true;
     double sigma_pos = 0.01;       // m
@@ -104,7 +118,7 @@ struct RelocOptions {
     struct Update {
       bool enable = true;
       std::string start_topic = "/driverseat_in";        // std_msgs/Bool true: collect
-      std::string stop_topic = "/driverseat_in_done";    // true: stop collecting, keep
+      std::string stop_topic = "/driverseat_in_done";    // true: stop & keep; false: stop & drop
       std::string clear_topic = "/driverseat_out_done";  // true: drop the points
       double margin = 1.2;      // m around the vehicle footprint (door swing)
       double min_range = 1.0;   // m from the sensor: robot body and arm never enter

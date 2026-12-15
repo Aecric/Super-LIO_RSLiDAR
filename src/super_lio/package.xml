@@ -17,6 +17,7 @@
   <depend>visualization_msgs</depend>
   <depend>pcl_ros</depend>
   <depend>nav_msgs</depend>
+  <depend>tf2_ros</depend>
   <depend>livox_ros_driver2</depend>
   <depend>super_lio_loop_msgs</depend>
   <depend>basic</depend>

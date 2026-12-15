@@ -1,6 +1,8 @@
 #ifndef ESKF_HPP_
 #define ESKF_HPP_
 
+#include <optional>
+
 #include "basic/alias.h"
 #include "basic/Manifold.h"
 #include "common/ds.h"
@@ -56,8 +58,18 @@ public:
 
   using ObsFunc = std::function<void(const KFState& kf_state, BASIC::M6& HT_Vinv_H, BASIC::V6& HT_Vinv_r)>;
   bool UpdateObserve(ObsFunc obs);
+  /// Chassis-origin velocity for the next scan, with bias-corrected gyro held fixed.
+  void SetBodyVelocityObs(const BASIC::SE3& T_imu_chassis, const BASIC::V3& v_chassis,
+                          const BASIC::V3& omega_imu, const BASIC::V3& sigma_xyz,
+                          BASIC::scalar max_innovation);
   /// Adds a v = 0 observation (std sigma, m/s) to the next UpdateObserve only.
   void SetZeroVelocityObs(BASIC::scalar sigma) { zupt_info_ = 1 / (sigma * sigma); }
+  /// Adds a stationary zero-acceleration observation R*(imu_scale*mean_acc - ba) + g = 0
+  /// (std sigma, m/s^2) to the next UpdateObserve only.
+  void SetZeroAccelerationObs(const BASIC::V3& mean_acc, BASIC::scalar sigma) {
+    zacc_mean_acc_ = mean_acc;
+    zacc_info_ = 1 / (sigma * sigma);
+  }
   /// Adds a pose = (R, p) observation (std rad, m) to the next UpdateObserve only.
   void SetPoseObs(const BASIC::SO3& R, const BASIC::V3& p, BASIC::scalar sigma_rot, BASIC::scalar sigma_pos) {
     hold_R_ = R;
@@ -101,7 +113,15 @@ private:
   
   bool  need_converge_  = true;
   float imu_scale_ = 1.0;
+  struct BodyVelocityObs {
+    BASIC::SE3 T_imu_chassis;
+    BASIC::V3 velocity, omega, info;
+    BASIC::scalar max_innovation;
+  };
+  std::optional<BodyVelocityObs> body_velocity_;
   BASIC::scalar zupt_info_ = 0;  // ZUPT information (1/sigma^2); 0 = off
+  BASIC::V3 zacc_mean_acc_ = BASIC::V3::Zero();
+  BASIC::scalar zacc_info_ = 0;  // stationary zero-acceleration information (1/sigma^2); 0 = off
   // Pose hold observation (information 1/sigma^2); 0 = off.
   BASIC::SO3 hold_R_;
   BASIC::V3 hold_p_ = BASIC::V3::Zero();

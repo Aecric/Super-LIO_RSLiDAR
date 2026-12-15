@@ -49,7 +49,7 @@ protected:
   void stateProcess();
   virtual bool kf_init();
   virtual bool map_init();
-  /// Called for every synced measure group before the state function.
+  /// Called after IMU propagation, before the scan observation.
   virtual void onMeasure() {}
   void Propagation_Undistort();
   void DownSample();
