@@ -370,9 +370,16 @@ class LocalizationSmoke(unittest.TestCase):
                 spin_for(2, True, wheel_speed=0.)
                 self.assertIn('[ZUPT] on: wheels idle', node_log())
 
-                # Short dropout: DEGRADED, never LOST, GOOD again once data is back.
+                # A delayed motion packet from before the stop must not cause LOST.
                 mark = len(states)
-                spin_for(2, False)
+                spin_for(.4, False)
+                old = Odometry()
+                old.header.stamp = node.get_clock().now().to_msg()
+                old.header.stamp.sec -= 2
+                old.child_frame_id = 'base_link'
+                old.twist.twist.linear.x = .2
+                wheel_pub.publish(old)
+                spin_for(1.6, False)
                 self.assertIn(3, states[mark:], 'dropout while standing must be DEGRADED')
                 self.assertNotIn(4, states[mark:])
                 self.assertNotIn(5, states[mark:])
@@ -547,6 +554,15 @@ class LocalizationSmoke(unittest.TestCase):
 
     def test_dynamic_map_update_and_reset(self):
         """Static obstacle addition commits global.pcd + map.pgm and resets to origin."""
+        self._check_map_motion('wheel_odom.use_tf:=false')
+
+    def test_dynamic_map_without_wheels(self):
+        self._check_map_motion('wheel_odom.enable:=false')
+
+    def test_dynamic_map_without_tf(self):
+        self._check_map_motion('wheel_odom.use_tf:=true')
+
+    def _check_map_motion(self, wheel_param):
         from geometry_msgs.msg import Twist
         executable = str(Path(get_package_prefix('super_lio')) / 'lib/super_lio/run_loclite_online')
         config = str(Path(get_package_share_directory('super_lio')) / 'config/loclite_livox.yaml')
@@ -562,6 +578,7 @@ class LocalizationSmoke(unittest.TestCase):
                 '-p', 'reloc.origin_prior.y:=-1.0',
                 '-p', 'reloc.origin_prior.z:=0.6',
                 '-p', 'reloc.origin_prior.yaw_step_deg:=360.0',
+                '-p', wheel_param,
                 '-p', 'map_update.kf_trans_thresh:=0.0',
                 '-p', 'map_update.kf_rot_thresh_deg:=0.0',
                 '-p', 'map_update.confirm_hits:=2',
@@ -589,12 +606,15 @@ class LocalizationSmoke(unittest.TestCase):
             lidar_pub = node.create_publisher(CustomMsg, '/livox/lidar', 10)
             cmd_pub = node.create_publisher(Twist, '/cmd_vel', 10)
 
+            wheel_pub = node.create_publisher(Odometry, '/wheel_speed', 10)
+
             def node_log():
                 log.flush()
                 log.seek(0)
                 return log.read()
 
-            def spin_for(seconds, moving=False, extra_pts=(), until=None):
+            def spin_for(seconds, moving=False, extra_pts=(), until=None, blocked=False):
+                start = time.monotonic()
                 end = time.monotonic() + seconds
                 counter = 0
                 pts = POINTS + list(extra_pts)
@@ -602,21 +622,28 @@ class LocalizationSmoke(unittest.TestCase):
                     self.assertIsNone(process.poll(), 'localization node exited')
                     if counter % 5 == 0:
                         twist = Twist()
-                        if moving:
-                            twist.linear.x = 0.05
+                        if moving or blocked:
+                            twist.linear.x = 0.08
                         cmd_pub.publish(twist)
                     stamp = node.get_clock().now().to_msg()
+                    wheel = Odometry()
+                    wheel.header.stamp = stamp
+                    wheel.child_frame_id = 'base_link'
+                    wheel.twist.twist.linear.x = 0.08 if moving else 0.0
+                    wheel_pub.publish(wheel)
                     imu = Imu()
                     imu.header.stamp = stamp
                     imu.linear_acceleration.z = 9.7946
                     imu_pub.publish(imu)
                     if counter % 5 == 0:
+                        # Translate the sensor along its X axis, keeping the map fixed.
+                        travel = (time.monotonic() - start) * wheel.twist.twist.linear.x
                         scan = CustomMsg()
                         scan.header.stamp = stamp
                         scan.point_num = len(pts)
                         scan.points = [
                             CustomPoint(
-                                x=float(x), y=float(y), z=float(z),
+                                x=float(x - travel), y=float(y), z=float(z),
                                 reflectivity=10, tag=0, line=0,
                                 offset_time=int(i * 50_000_000 / len(pts)))
                             for i, (x, y, z) in enumerate(pts)
@@ -635,6 +662,9 @@ class LocalizationSmoke(unittest.TestCase):
                 pgm_file = Path(directory) / 'map.pgm'
                 yaml_file = Path(directory) / 'map.yaml'
 
+                spin_for(2, blocked=True, extra_pts=box_pts)
+                self.assertEqual(map_file.read_bytes(), original)
+                self.assertFalse(any(msg.width for msg in patches))
                 spin_for(
                     10, moving=True, extra_pts=box_pts,
                     until=lambda: 'swapped persisted map' in node_log())

@@ -325,7 +325,6 @@ void ROSWrapper::setupWheelOdom() {
                              t.linear.x, t.linear.y, t.angular.z, msg->child_frame_id};
         std::lock_guard lock(wheel_mutex_);
         motion_.observe(reading, cfg);
-        if (!reading.still(cfg)) standstill_ = false;
         wheel_history_.add(reading);
       });
 }
@@ -335,7 +334,7 @@ ROSWrapper::WheelOdomSample ROSWrapper::wheelOdomState(std::optional<double> sca
   const auto& w = reloc_options_.wheel_odom;
   if (!w.enable) return out;
   std::lock_guard lock(wheel_mutex_);
-  const auto selected = wheel_history_.select(scan_end ? *scan_end : now().seconds(), w);
+  const auto selected = wheel_history_.select(scan_end ? *scan_end : now().seconds(), w, motion_.command);
   out.future_only = selected.future_only;
   if (!selected.reading) return out;
   const auto& sample = *selected.reading;
@@ -384,16 +383,14 @@ void ROSWrapper::setupCmdVel() {
   // Best effort matches both reliable and best-effort publishers.
   const auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort().durability_volatile();
   // Idle from startup: a robot nobody has commanded yet is standing.
-  motion_.command = -1;
   auto on_cmd = [this](const geometry_msgs::msg::Twist& twist) {
     constexpr double kZero = 1e-3;
     if (std::abs(twist.linear.x) > kZero || std::abs(twist.linear.y) > kZero ||
         std::abs(twist.angular.z) > kZero) {
-      motion_.command = now().seconds();
+      motion_.recordCommand(now().seconds());
       // The robot may move before the next scan: a dropout from here on is not
       // a standstill, even once this command has expired. Same thread as the
       // watchdog and the scans (single-threaded executor).
-      standstill_ = false;
     }
   };
   if (still.cmd_vel_stamped)
@@ -756,10 +753,12 @@ void ROSWrapper::publishLocStatus() {
   // A dropout while standing (ZUPT / pose hold at the last scan, command still
   // idle) cannot move the pose: keep it, DEGRADED, for up to still_dropout_max_.
   const auto wheel = wheelOdomState();
+  // A late packet predating a confirmed stop cannot revoke it. Any newer
+  // motion event is retained by the timeline even after the sample expires.
   const bool motion_idle = wheel.fresh
-      ? wheel.confirmed && motion_.wheelRestReady(wheel.stamp, reloc_options_.wheel_odom)
+      ? wheel.still || wheel.stamp < motion_.rest_stamp
       : !wheel.future_only && cmdState() == CmdState::kIdle;
-  const bool ride_out = standstill_ && motion_idle && imu_age >= 0 && lidar_age >= 0 &&
+  const bool ride_out = motion_.standing() && motion_idle && imu_age >= 0 && lidar_age >= 0 &&
                         std::max(imu_age, lidar_age) <= still_dropout_max_;
   if (!is_active()) loc_state_ = 5;
   else if (loc_state_ == 2 && timed_out && ride_out) {

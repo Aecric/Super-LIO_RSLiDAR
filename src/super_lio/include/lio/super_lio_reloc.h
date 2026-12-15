@@ -13,6 +13,7 @@
 
 #include "super_lio.h"
 #include "lio/reloc/dynamic_map_updater.h"
+#include "lio/reloc/motion_policy.h"
 #include "lio/reloc/fc_gate.h"
 #include "lio/reloc/genz_refiner.h"
 #include "lio/reloc/kiss_global_matcher.h"
@@ -148,8 +149,9 @@ private:
   int moving_windows_ = 0;
   bool zupt_active_ = false;
   WheelFusion wheel_fusion_;
-  MotionState motion_state_ = MotionState::Unknown;
-  bool frame_still_ = false;
+  ScanMotion scan_motion_;
+  MotionDecision motion_;
+  BASIC::V3 scan_omega_ = BASIC::V3::Zero();
   // Pose hold anchor and how far the scans tried to pull away from it.
   bool hold_set_ = false;
   BASIC::SO3 hold_R_;

@@ -36,7 +36,7 @@ struct RelocOptions {
     double still_max_speed = 0.08;
     double sigma_vx = 0.05, sigma_vy = 0.03, sigma_vz = 0.05;
     double pure_rot_sigma_v = 0.01;
-    double max_yaw_error = 0.15;  // rad/s, pure rotation wheel vs chassis gyro
+    double max_yaw_error = 0.15;  // rad/s, wheel yaw rate vs chassis gyro
     double max_innovation = 0.5;  // m/s, zero disables gating
     bool use_tf = true;
     std::vector<double> lidar_to_base_xyz_rpy{0, 0, 0, 0, 0, 0};  // m, rad

@@ -111,7 +111,7 @@
     wheel_odom.sigma_vy: 0.03                 # lateral std, m/s
     wheel_odom.sigma_vz: 0.05                 # vertical std, m/s
     wheel_odom.pure_rot_sigma_v: 0.01         # m/s
-    wheel_odom.max_yaw_error: 0.15            # rad/s, pure rotation vs chassis gyro
+    wheel_odom.max_yaw_error: 0.15            # rad/s, wheel yaw rate vs chassis gyro
     wheel_odom.max_innovation: 0.5            # m/s, zero disables slip gate
     wheel_odom.use_tf: true
     # T_lidar_chassis when use_tf is false, translation in m and RPY in rad

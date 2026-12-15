@@ -87,8 +87,7 @@ public:
     {
       std::lock_guard lock(wheel_mutex_);
       wheel_history_.clear();
-      motion_.wheel_motion = motion_.wheel_sample = -1;
-      standstill_ = false;
+      motion_.wheel_motion = motion_.wheel_sample = motion_.rest_stamp = -1;
     }
     lidar_buffer_.clear();
     synchronized_lidar_timing_.reset();
@@ -116,8 +115,8 @@ public:
   /// Tracking reports whether the robot stood still (ZUPT / pose hold) at the
   /// last scan; a sensor dropout that starts then is DEGRADED, not LOST. Any
   /// motion command clears it until the next scan.
-  void setStandstill(bool still, double scan_end = -1) {
-    standstill_ = still && motion_.stationarySince(scan_end);
+  void setStandstill(bool still, double scan_end = -1, double wheel_stamp = -1) {
+    motion_.recordScan(still, scan_end, wheel_stamp);
   }
   const MotionTimeline& motionTimeline() const { return motion_; }
   const RelocOptions& relocOptions() const { return reloc_options_; }
@@ -230,7 +229,6 @@ private:
   double imu_timeout_ = 1, lidar_timeout_ = 2;
   // DEGRADED: sensor dropout while standing still (runtime.still_dropout_max_sec).
   double still_dropout_max_ = 5;
-  bool standstill_ = false;
   double degraded_since_ = -1;
   bool output_since_degraded_ = false;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr loc_state_pub_, ndt_status_pub_;

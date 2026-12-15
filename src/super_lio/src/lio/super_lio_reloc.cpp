@@ -181,8 +181,8 @@ void SuperLIOReLoc::Reset() {
   cold_start_attempts_ = 0;
   moving_windows_ = 0;
   wheel_fusion_ = {};
-  motion_state_ = MotionState::Unknown;
-  frame_still_ = false;
+  scan_motion_ = {};
+  motion_ = {};
   zupt_active_ = false;
   hold_set_ = false;
   verify_left_ = 0;
@@ -289,8 +289,7 @@ bool SuperLIOReLoc::initWindowStill(int imu_count, const V3& mean_gyro, const V3
 
 void SuperLIOReLoc::onMeasure() {
   const auto& options = data_wrapper_->relocOptions();
-  frame_still_ = false;
-  motion_state_ = MotionState::Unknown;
+  motion_ = {};
   if (!data_wrapper_->localization() || !kf_->init_) {
     zupt_active_ = false;
     hold_set_ = false;
@@ -316,24 +315,24 @@ void SuperLIOReLoc::onMeasure() {
   V3 omega_imu = V3::Zero(), velocity = V3::Zero();
   double yaw_rate = std::numeric_limits<double>::quiet_NaN();
   double innovation = std::numeric_limits<double>::quiet_NaN();
+  if (stats.valid) omega_imu = mean_gyro - state.bg;
   if (wheel.has_extrinsic && stats.valid) {
-    omega_imu = mean_gyro - state.bg;
     yaw_rate = (wheel.T_imu_chassis.R_.transpose() * omega_imu).z();
     if (!wheel.linear_still) velocity = V3(wheel.vx, wheel.vy, 0);
     innovation = (velocity - kf_->PredictBodyVelocity(wheel.T_imu_chassis, omega_imu)).norm();
   }
   const double end = measures_.lidar.end_time;
-  const auto decision = wheel_fusion_.decide(wheel, data_wrapper_->motionTimeline(), end,
-      cmd == ROSWrapper::CmdState::kIdle, imuStill(stats), state.v.norm(), yaw_rate, innovation, options);
-  motion_state_ = decision.state;
-  frame_still_ = motion_state_ == MotionState::Stationary;
-  const bool still = options.zupt.enable && frame_still_;
+  const MotionInput input{end, cmd == ROSWrapper::CmdState::kIdle, stats.valid,
+                          imuStill(stats), state.v.norm(), yaw_rate, innovation};
+  motion_ = wheel_fusion_.decide(wheel, data_wrapper_->motionTimeline(), input, options);
+  scan_omega_ = omega_imu;
+  const bool still = options.zupt.enable && motion_.apply_standstill;
   if (still) {
     kf_->SetZeroVelocityObs(options.zupt.velocity_sigma);
     kf_->SetZeroAccelerationObs(mean_acce, 0.05);
-  } else if (decision.mode == WheelMode::Drive || decision.mode == WheelMode::Rotate) {
+  } else if (motion_.mode == WheelMode::Drive || motion_.mode == WheelMode::Rotate) {
     V3 sigma(w.sigma_vx, w.sigma_vy, w.sigma_vz);
-    if (decision.mode == WheelMode::Rotate) sigma.setConstant(w.pure_rot_sigma_v);
+    if (motion_.mode == WheelMode::Rotate) sigma.setConstant(w.pure_rot_sigma_v);
     kf_->SetBodyVelocityObs(wheel.T_imu_chassis, velocity, omega_imu, sigma, w.max_innovation);
   }
   if (still != zupt_active_) {
@@ -346,7 +345,7 @@ void SuperLIOReLoc::onMeasure() {
               << " rad/s, acc_std=" << stats.acc_std << " m/s^2, |v|=" << v.norm() << " m/s" << RESET;
   }
   holdPose();
-  data_wrapper_->setStandstill(zupt_active_ || hold_set_, end);
+  data_wrapper_->setStandstill(zupt_active_ || hold_set_, end, wheel.stamp);
 }
 
 void SuperLIOReLoc::holdPose() {
@@ -355,7 +354,7 @@ void SuperLIOReLoc::holdPose() {
   // wrong acceptance. DEGRADED (sensor dropout while standing) keeps the anchor:
   // it is what pins the pose when the data comes back.
   const int loc_state = data_wrapper_->locState();
-  if (!hold.enable || !frame_still_ || (loc_state != 2 && loc_state != 3)) {
+  if (!hold.enable || !motion_.apply_standstill || (loc_state != 2 && loc_state != 3)) {
     if (hold_set_) {
       LOG(INFO) << YELLOW << " ---> [Hold] released after " << hold_scans_ << " scans; max offset from the anchor "
                 << hold_max_offset_ << " m, " << hold_max_rot_deg_ << " deg" << RESET;
@@ -392,7 +391,7 @@ bool SuperLIOReLoc::verifyScan(const NavState& state, std::size_t matched) {
   const std::size_t scan_points = ds_undistort_->size();
   const double ratio = scan_points > 0 ? static_cast<double>(matched) / scan_points : 0.0;
   // Missing or inconsistent data cannot establish motion. Keep the drift guard.
-  if (motion_state_ == MotionState::Moving) verify_check_drift_ = false;
+  if (motion_.motion_confirmed) verify_check_drift_ = false;
   const double drift = (state.p - verify_anchor_).norm();
   const double speed = state.v.norm();
   verify_min_ratio_ = std::min(verify_min_ratio_, ratio);
@@ -747,6 +746,7 @@ bool SuperLIOReLoc::kf_init(){
     const auto& verify = data_wrapper_->relocOptions().verify;
     verify_left_ = verify.frames;
     verify_anchor_ = state.p;
+    scan_motion_.reset(measures_.lidar.end_time, kf_->GetNavState());
     verify_check_drift_ = true;
     verify_min_ratio_ = 1.0;
     verify_max_drift_ = verify_max_speed_ = 0.0;
@@ -955,7 +955,7 @@ void SuperLIOReLoc::updateVehicleLayer() {
   }
   // Only from a currently healthy tracked pose: verify finite state and >= 10 matches on THIS
   // scan (UpdateMap runs ahead of Output()'s LOST transition).
-  if (!collecting || data_wrapper_->locState() != 2 || verify_left_ > 0 || frame_still_) return;
+  if (!collecting || data_wrapper_->locState() != 2 || verify_left_ > 0 || !motion_.collect_map) return;
   const auto nav = kf_->GetNavState();
   const auto& verify = data_wrapper_->relocOptions().verify;
   if (!nav.p.allFinite() || !nav.R.R_.allFinite() || !nav.v.allFinite() || nav.v.norm() > verify.max_speed) return;
@@ -992,7 +992,7 @@ void SuperLIOReLoc::updateDynamicMap() {
   if (!state.p.allFinite() || !state.R.R_.allFinite() || !state.v.allFinite() || !state.bg.allFinite()) return;
 
   const auto& cfg = data_wrapper_->relocOptions().map_update;
-  const bool collect_evidence = !frame_still_ &&
+  const bool collect_evidence = motion_.collect_map &&
       !(cfg.pause_during_driverseat && data_wrapper_->vehicleCollecting());
   std::size_t matched = 0;
   std::size_t base_matched = 0;
@@ -1047,7 +1047,7 @@ void SuperLIOReLoc::updateDynamicMap() {
 
   DynamicMapUpdater::ScanUpdateInput in;
   in.stamp = stamp;
-  in.frame_still = frame_still_;
+  in.frame_still = motion_.apply_standstill;
   if (collect_evidence) {
     Eigen::Matrix2d H_xy = Eigen::Matrix2d::Zero();
     for (const auto& [bkey, blk] : wall_blocks) {
@@ -1258,6 +1258,8 @@ bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
 
 void SuperLIOReLoc::UpdateMap() {
   if (data_wrapper_->localization()) {
+    scan_motion_.finish(motion_, measures_.lidar.end_time, kf_->GetNavState(),
+                        data_wrapper_->relocOptions(), scan_omega_);
     if (map_job_.valid()) return;
     updateVehicleLayer();
     updateDynamicMap();
