@@ -139,7 +139,9 @@ void ROSWrapper::setupLocalization() {
   r.last_pose.enable = declare_parameter<bool>("reloc.last_pose.enable", r.last_pose.enable);
   r.last_pose.max_delta_trans = declare_parameter<double>("reloc.last_pose.max_delta_trans", r.last_pose.max_delta_trans);
   r.last_pose.max_delta_rot_deg = declare_parameter<double>("reloc.last_pose.max_delta_rot_deg", r.last_pose.max_delta_rot_deg);
-  r.origin_prior.fast_first = declare_parameter("reloc.origin_prior.fast_first", true);
+  r.origin_prior.workers = declare_parameter<int>("reloc.origin_prior.workers", r.origin_prior.workers);
+  r.origin_prior.adaptive_verify = declare_parameter<bool>("reloc.origin_prior.adaptive_verify",
+                                                           r.origin_prior.adaptive_verify);
   r.origin_prior.enable = declare_parameter<bool>("reloc.origin_prior.enable", r.origin_prior.enable);
   r.origin_prior.x = declare_parameter<double>("reloc.origin_prior.x", r.origin_prior.x);
   r.origin_prior.y = declare_parameter<double>("reloc.origin_prior.y", r.origin_prior.y);
@@ -263,6 +265,7 @@ void ROSWrapper::setupLocalization() {
       r.verify.min_match_ratio < 0 || r.verify.min_match_ratio > 1 ||
       r.verify.max_still_drift <= 0 || r.verify.max_speed <= 0 ||
       !positive(r.last_pose.max_delta_trans) || !positive(r.last_pose.max_delta_rot_deg) ||
+      r.origin_prior.workers < 1 || r.origin_prior.workers > 4 ||
       r.origin_prior.yaw_step_deg <= 0 || r.origin_prior.yaw_step_deg > 360 ||
       r.origin_prior.max_delta_trans <= 0 || r.kiss.min_agreeing_candidates < 1 || r.genz.map_voxel <= 0 ||
       r.genz.max_points_per_voxel < 1 || r.genz.max_iterations < 1 || r.genz.coarse_max_corr <= 0 ||

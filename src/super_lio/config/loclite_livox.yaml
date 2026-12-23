@@ -177,7 +177,8 @@
     vehicle.update.margin: 1.2                # m around the modeled footprint
     vehicle.update.min_range: 1.0             # m from the sensor
     reloc.initial_pose_frame: "base_link"    # body described by /initialpose (header stays map)
-    reloc.origin_prior.fast_first: true      # first FC pass publishes immediately on first origin sweep
+    reloc.origin_prior.workers: 4            # 1..4, one independent NDT per lane
+    reloc.origin_prior.adaptive_verify: true # first sweep only, 3/5/full tracking scans
     reloc.origin_prior.enable: true
     reloc.origin_prior.x: 0.0                 # IMU position where the device usually starts
     reloc.origin_prior.y: 0.0

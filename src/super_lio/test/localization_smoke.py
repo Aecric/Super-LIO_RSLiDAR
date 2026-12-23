@@ -225,8 +225,8 @@ class LocalizationSmoke(unittest.TestCase):
                                        '--ros-args', '-p', 'reloc.origin_prior.x:=2.0',
                                        '-p', 'reloc.origin_prior.y:=-1.0',
                                        '-p', 'reloc.origin_prior.z:=0.6',
-                                       # The corner scene is 90-degree symmetric: one yaw hypothesis.
-                                       '-p', 'reloc.origin_prior.yaw_step_deg:=360.0'],
+                                       # Exercise two opposite headings without the 90-degree symmetry.
+                                       '-p', 'reloc.origin_prior.yaw_step_deg:=180.0'],
                                        stdout=log, stderr=log)
             rclpy.init()
             node = rclpy.create_node('cold_start_smoke')
@@ -258,6 +258,11 @@ class LocalizationSmoke(unittest.TestCase):
                     rclpy.spin_once(node, timeout_sec=.01)
                     time.sleep(.01)
                 self.assertTrue(odoms, 'cold start should localize without /initialpose')
+                log.flush()
+                output = Path(log.name).read_text()
+                self.assertIn('origin candidate 2/2', output)
+                self.assertIn('origin workers=2 verify_frames=', output)
+                self.assertIn('[Verify] passed', output)
                 self.assertIn(1, states)
                 pose = odoms[-1].pose.pose
                 self.assertAlmostEqual(pose.position.x, 2., delta=.15)

@@ -67,7 +67,7 @@ private:
   struct AlignmentResult {
     BASIC::M4 pose = BASIC::M4::Identity();
     bool aligned = false;
-    bool direct_origin = false;
+    std::optional<int> origin_frames;
     bool from_last_pose = false;
   };
   static AlignmentResult alignToMap(const AlignmentInput& input);
@@ -75,7 +75,7 @@ private:
   static Selection selectCandidate(const AlignmentInput& input, const BASIC::CloudPtr& query,
                             const std::vector<Eigen::Matrix4d>& guesses,
                             double max_delta_trans, double max_delta_rot_deg, std::size_t min_passed,
-                            const char* label, Eigen::Matrix4d& T_map_imu, bool fast_origin = false);
+                            const char* label, Eigen::Matrix4d& T_map_imu, std::optional<int>* origin_frames = nullptr);
   std::future<AlignmentResult> alignment_;
   bool alignment_valid_ = false;
   double alignment_scan_end_ = 0;
@@ -171,6 +171,7 @@ private:
   int hold_scans_ = 0;
   BASIC::scalar hold_max_offset_ = 0, hold_max_rot_deg_ = 0;
   // Post-acceptance verification window.
+  int verify_total_ = 0;
   int verify_left_ = 0;
   bool verify_failed_ = false;
   bool verify_check_drift_ = true;

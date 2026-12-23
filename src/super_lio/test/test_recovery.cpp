@@ -31,15 +31,22 @@ TEST(Recovery, BaseYawWithTiltAndTranslationRoundTrips) {
   EXPECT_TRUE(manualImuPose(back,imu_base,level).isApprox(tilted,1e-9));
 }
 
-TEST(Recovery, FirstPassingYawEndsFirstOriginSweep) {
-  for (int pass = 1; pass <= 8; ++pass) {
-    int i = 1;
-    while (i <= 8 && !fastOrigin(true, 1, i == pass)) ++i;
-    EXPECT_EQ(i, pass);
-  }
-  EXPECT_FALSE(fastOrigin(true, 1, false));
-  EXPECT_FALSE(fastOrigin(true, 2, true));
-  EXPECT_FALSE(fastOrigin(false, 1, true));
+TEST(Recovery, OriginConfidenceRequiresAllMetrics) {
+  EXPECT_EQ(originVerifyFrames(10,true,1,.95,.90,.875,.05,.5,5),3);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.90,.85,.75,.065,1,10),5);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.95,.90,.875,.06,.5,5),5);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.99,.70,.01,0,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.99,1,.01,0,11),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.99,1,.01,1.1,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.89,.99,1,.01,0,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.84,1,.01,0,0),10);
+}
+
+TEST(Recovery, OriginVerifyHonorsRetryAndConfiguredWindow) {
+  EXPECT_EQ(originVerifyFrames(10,false,1,1,1,1,0,0,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,2,1,1,1,0,0,0),10);
+  EXPECT_EQ(originVerifyFrames(2,true,1,1,1,1,0,0,0),2);
+  EXPECT_EQ(originVerifyFrames(0,true,1,1,1,1,0,0,0),0);
 }
 
 TEST(Recovery, OriginOnlyAtStartup) {

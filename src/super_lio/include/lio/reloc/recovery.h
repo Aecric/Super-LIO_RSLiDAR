@@ -25,8 +25,17 @@ inline Eigen::Matrix4d manualImuPose(const Eigen::Matrix4d& map_base,
   return result;
 }
 
-inline bool fastOrigin(bool enabled, int attempt, bool passed) {
-  return enabled && attempt == 1 && passed;
+// Only called after FC, agreement and ambiguity checks. Never extend an
+// explicitly shorter window, including the documented zero-frame override.
+inline int originVerifyFrames(int frames, bool adaptive, int attempt, double inlier,
+                              double wall, double coverage, double rmse,
+                              double translation, double rotation_deg) {
+  if (!adaptive || attempt != 1) return frames;
+  if (inlier >= 0.95 && wall >= 0.90 && coverage >= 0.875 && rmse <= 0.05 &&
+      translation <= 0.5 && rotation_deg <= 5.0) return std::min(frames, 3);
+  if (inlier >= 0.90 && wall >= 0.85 && coverage >= 0.75 && rmse <= 0.065 &&
+      translation <= 1.0 && rotation_deg <= 10.0) return std::min(frames, 5);
+  return frames;
 }
 
 // Manual alignment is handled separately. A failed local verification may

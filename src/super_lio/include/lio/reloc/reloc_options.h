@@ -142,7 +142,8 @@ struct RelocOptions {
   /// Devices usually power up near where the map was started (map origin), so
   /// the cold start first tries that position with a set of yaw hypotheses.
   struct OriginPrior {
-    bool fast_first = true;
+    int workers = 4;
+    bool adaptive_verify = true;
     bool enable = true;
     double x = 0.0, y = 0.0, z = 0.0;   // IMU position in the map
     double yaw_step_deg = 45.0;         // hypotheses 0, step, 2*step, ...
