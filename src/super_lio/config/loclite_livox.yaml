@@ -88,16 +88,22 @@
 
     # Initialization against the fixed map (keep the device still while it runs).
     #   /initialpose: guess -> NDT -> GenZ-ICP -> FC
-    #   no initial pose (startup / after LOST): cold start
-    #     0. last GOOD pose of this run, if any -> NDT -> GenZ-ICP -> FC
-    #     1. if it fails: map origin with yaw hypotheses -> NDT -> GenZ-ICP -> FC
-    #     2. if none passes: KISS-Matcher candidates -> NDT -> GenZ-ICP -> FC
+    #   startup: origin yaw sweep, then global KISS
+    #   after LOST: wheel/gyro prediction or recent verified pose, then KISS
     # An /initialpose received at any time takes over from the cold start.
     reloc.cold_start.enable: true
     reloc.cold_start.max_attempts: 0          # 0 = keep retrying until /initialpose
     reloc.last_pose.enable: true
-    reloc.last_pose.max_delta_trans: 1.0      # m, FC: allowed distance from the last GOOD pose
+    reloc.last_pose.max_delta_trans: 1.0      # m, FC: maximum translation from local prior
     reloc.last_pose.max_delta_rot_deg: 15.0   # deg
+    # Recovery only. Keep startup/manual verification independent.
+    reloc.recovery.base_radius: 0.5          # m, capped by last_pose.max_delta_trans
+    reloc.recovery.travel_error: 0.10       # extra m per metre of wheel travel
+    reloc.recovery.max_age: 30.0            # s since trusted correction
+    reloc.recovery.max_velocity_error: 0.25 # m/s, wheel vs corrected IMU velocity
+    reloc.recovery.conflict_frames: 3       # consecutive conflicts before LOST
+    reloc.recovery.trust_frames: 5          # consecutive supported scans to refresh
+    reloc.recovery.max_still_drift: 0.08    # m, tightens verify.max_still_drift
     # Motion commands restart wheel standstill confirmation. IMU motion vetoes rest.
     wheel_odom.enable: true
     wheel_odom.topic: "/wheel_speed"
