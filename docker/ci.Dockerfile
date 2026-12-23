@@ -128,7 +128,7 @@ RUN /bin/bash -c "set -euo pipefail; \
       'Version: ${PACKAGE_VERSION}-0jammy' \
       \"Architecture: \${DEB_ARCH}\" \
       'Maintainer: Super-LIO maintainers <lswang@mail.ecust.edu.cn>' \
-      'Depends: ros-${ROS_DISTRO}-rclcpp, ros-${ROS_DISTRO}-pcl-ros, ros-${ROS_DISTRO}-pcl-conversions, ros-${ROS_DISTRO}-rosidl-default-runtime, ros-${ROS_DISTRO}-geometry-msgs, ros-${ROS_DISTRO}-sensor-msgs, ros-${ROS_DISTRO}-std-msgs, ros-${ROS_DISTRO}-visualization-msgs, ros-${ROS_DISTRO}-nav-msgs, ros-${ROS_DISTRO}-livox-ros-driver2, libgoogle-glog0v5, libtbb12, libeigen3-dev, libpcl-dev' \
+      'Depends: python3-yaml, ros-${ROS_DISTRO}-ros2bag, ros-${ROS_DISTRO}-rclcpp, ros-${ROS_DISTRO}-pcl-ros, ros-${ROS_DISTRO}-pcl-conversions, ros-${ROS_DISTRO}-rosidl-default-runtime, ros-${ROS_DISTRO}-geometry-msgs, ros-${ROS_DISTRO}-sensor-msgs, ros-${ROS_DISTRO}-std-msgs, ros-${ROS_DISTRO}-visualization-msgs, ros-${ROS_DISTRO}-nav-msgs, ros-${ROS_DISTRO}-livox-ros-driver2, libgoogle-glog0v5, libtbb12, libeigen3-dev, libpcl-dev' \
       \"Installed-Size: \${INSTALLED_SIZE}\" \
       'Section: misc' \
       'Priority: optional' \
@@ -150,6 +150,8 @@ RUN /bin/bash -c "set -euo pipefail; \
     for package in basic super_lio_loop_msgs super_lio_loop_backend super_lio; do \
       test \"\$(ros2 pkg prefix \${package})\" = '/opt/ros/${ROS_DISTRO}'; \
     done; \
+    ros2 run super_lio record_motion --dry-run -p train | grep -F '/hikari_loc/matching_quality'; \
+    python3 -c 'import yaml; from super_lio.msg import MatchingQuality; MatchingQuality()'; \
     if ldd /opt/ros/${ROS_DISTRO}/lib/super_lio/super_lio_node | grep -q 'not found'; then \
       echo 'super_lio_node has unresolved shared libraries' >&2; exit 1; \
     fi; \

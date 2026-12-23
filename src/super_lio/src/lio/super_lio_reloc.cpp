@@ -363,6 +363,14 @@ void SuperLIOReLoc::onMeasure() {
     if (motion_.mode == WheelMode::Rotate) sigma.setConstant(w.pure_rot_sigma_v);
     kf_->SetBodyVelocityObs(wheel.T_imu_chassis, velocity, omega_imu, sigma, w.max_innovation);
   }
+  if (quality_) {
+    quality_->wheel_fresh = wheel.fresh;
+    quality_->zupt_active = still;
+    if (wheel.fresh) {
+      quality_->wheel_innovation = innovation;
+      quality_->yaw_rate_error = std::abs(wheel.wz - yaw_rate);
+    }
+  }
   if (still != zupt_active_) {
     zupt_active_ = still;
     const auto v = kf_->GetNavState().v;

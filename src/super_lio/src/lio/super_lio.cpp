@@ -1,5 +1,6 @@
 
 #include "lio/super_lio.h"
+#include "lio/matching_quality.h"
 
 #include <sys/resource.h>
 #include <ctime>
@@ -286,6 +287,11 @@ void SuperLIO::stateProcess(){
     return mark();
   };
   const auto deskew = run(&SuperLIO::Propagation_Undistort, "[Undistort]");
+  quality_.reset();
+  if (data_wrapper_->wantsQuality()) {
+    auto& q = quality_.emplace();
+    q.wheel_innovation = q.yaw_rate_error = std::numeric_limits<double>::quiet_NaN();
+  }
   onMeasure();
   const auto sample = run(&SuperLIO::DownSample, "[DownSample]");
   const auto observe = run(&SuperLIO::Observe, "[Observe]");
@@ -829,7 +835,8 @@ void SuperLIO::Observe(){
   }
 
   ivox_->reset_max_group();
-  int iter_num = 0;
+  M6d lidar_information = M6d::Zero();
+  const auto prior = kf_->GetNavState();
   timing.markPrepared();
 
   kf_->UpdateObserve([&, this](const ESKF::KFState &kf_state, M6 &HTVH, V6 &HTVr) {
@@ -894,6 +901,10 @@ void SuperLIO::Observe(){
     HTVH = sum_HTVH.cast<scalar>();
     HTVr = sum_HTVr.cast<scalar>();
 
+    if (quality_) {
+      ++quality_->iteration_count;
+      lidar_information = sum_HTVH / 1000.0;  // Remove the filter's point weight.
+    }
     if(need_converge) return;
 
     int _effect_knn_num = 0;
@@ -907,8 +918,26 @@ void SuperLIO::Observe(){
     // LOG(INFO) << "effect_knn_num_: " << effect_knn_num_ << ", _effect_knn_num: " << _effect_knn_num;
     effect_knn_num_ = _effect_knn_num;
 
-    iter_num++;
   });
+
+  if (quality_) {
+    auto& q = *quality_;
+    q.raw_points = measures_.lidar.raw_points;
+    q.filtered_points = measures_.lidar.pc->size();
+    q.downsampled_points = ptsize;
+    fillMatchingQuality(q, lidar_information, effect_mask_, effect_errors_);
+    q.wheel_accepted = kf_->lastWheelAccepted();
+    const auto posterior = kf_->GetNavState();
+    const auto rotation = (prior.R.inverse() * posterior.R).log_vee();
+    const auto cov = kf_->GetCov();
+    for (int i = 0; i < 3; ++i) {
+      q.correction_xyz[i] = posterior.p[i] - prior.p[i];
+      q.correction_rotation_vector[i] = rotation[i];
+    }
+    for (int i = 0; i < 6; ++i)
+      for (int j = 0; j < 6; ++j) q.pose_covariance[6*i+j] = cov(i,j);
+    data_wrapper_->publishQuality(q, measures_.lidar.end_time);
+  }
 
   timing.report(data_wrapper_->get_logger(), "observe", measures_.lidar.end_time,
                 ptsize, measures_.imu.size());

@@ -441,6 +441,7 @@ TEST_F(WheelFusionTest, RepeatedReadingAddsInformationOnlyOnce) {
     if (action.mode == WheelMode::Drive)
       filter.SetBodyVelocityObs(SE3(), velocity, V3::Zero(), V3::Constant(0.05), 0.5);
     ASSERT_TRUE(filter.UpdateObserve(NoLidarObservation));
+    EXPECT_EQ(filter.lastWheelAccepted(), action.mode == WheelMode::Drive);
     EXPECT_NEAR(filter.GetNavState().v.x(), 0.2, 1e-5);
     EXPECT_NEAR(filter.GetCov()(6, 6), 0.00125, 1e-7);
   }
@@ -485,6 +486,7 @@ TEST(EskfBodyVelocity, RejectsSlipWithoutAddingInformation) {
   filter.SetCov(ESKF::COV::Identity());
   filter.SetBodyVelocityObs(SE3(), V3(5, 0, 0), V3::Zero(), V3::Constant(0.01), 0.5);
   ASSERT_TRUE(filter.UpdateObserve(NoLidarObservation));
+  EXPECT_FALSE(filter.lastWheelAccepted());
   EXPECT_TRUE(filter.GetSysState().v.isApprox(v));
   EXPECT_TRUE(filter.GetCov().isIdentity());
 }

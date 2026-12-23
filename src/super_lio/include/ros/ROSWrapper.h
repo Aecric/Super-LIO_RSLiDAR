@@ -49,6 +49,7 @@
 
 /// msgs
 #include "super_lio/msg/cloud_pose.hpp"
+#include "super_lio/msg/matching_quality.hpp"
 #include "super_lio/msg/cloud_pose2.hpp"
 #include "super_lio_loop_msgs/msg/keyframe.hpp"
 #include "super_lio_loop_msgs/srv/get_corrected_poses.hpp"
@@ -109,6 +110,9 @@ public:
   /// nothing is deserialised and nothing is processed.
   bool is_active() const { return active_.load(std::memory_order_acquire); }
 
+  using MatchingQuality = super_lio::msg::MatchingQuality;
+  bool wantsQuality() const { return quality_pub_->get_subscription_count() > 0; }
+  void publishQuality(MatchingQuality& quality, double scan_end);
   bool localization() const { return localization_; }
   void setLocState(int state) { loc_state_ = state; }
   int locState() const { return loc_state_; }
@@ -217,6 +221,7 @@ private:
   double last_prediction_stamp_ = -1;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr prediction_pub_;
   void publishLocStatus();
+  rclcpp::Publisher<MatchingQuality>::SharedPtr quality_pub_;
   bool localization_ = false;
   int loc_state_ = 5;
   RelocOptions reloc_options_;

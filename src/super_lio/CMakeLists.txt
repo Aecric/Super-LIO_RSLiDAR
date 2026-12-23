@@ -54,6 +54,7 @@ endif()
 rosidl_generate_interfaces(${PROJECT_NAME}
   msg/CloudPose.msg
   msg/CloudPose2.msg
+  msg/MatchingQuality.msg
   DEPENDENCIES std_msgs sensor_msgs geometry_msgs
 )
 
@@ -149,6 +150,8 @@ install(DIRECTORY
   DESTINATION include/${PROJECT_NAME}
 )
 
+install(PROGRAMS scripts/record_motion.py DESTINATION lib/${PROJECT_NAME} RENAME record_motion)
+
 install(DIRECTORY launch/
   DESTINATION share/${PROJECT_NAME}/launch
 )
@@ -190,6 +193,10 @@ if(BUILD_TESTING)
     ament_add_gtest(test_recovery test/test_recovery.cpp)
     if(TARGET test_recovery)
       target_link_libraries(test_recovery Eigen3::Eigen)
+    endif()
+    ament_add_gtest(test_matching_quality test/test_matching_quality.cpp)
+    if(TARGET test_matching_quality)
+      target_link_libraries(test_matching_quality lio ${cpp_typesupport_target})
     endif()
     ament_add_gtest(test_eskf_rotation test/test_eskf_rotation.cpp)
     if(TARGET test_eskf_rotation)

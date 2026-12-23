@@ -427,6 +427,7 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
   P_ = 0.5 * (P_ + P_.transpose());
 
   dx_.setZero();
+  last_wheel_accepted_ = body_velocity_.has_value() && options_.num_iterations_ > 0;
   body_velocity_.reset();
   zupt_info_ = 0;
   zacc_info_ = 0;
