@@ -294,12 +294,15 @@ class LocalizationSmoke(unittest.TestCase):
                                        '-p', 'reloc.origin_prior.y:=-1.0',
                                        '-p', 'reloc.origin_prior.z:=0.6',
                                        '-p', 'reloc.origin_prior.yaw_step_deg:=360.0',
+                                       # Force the no-global-matcher recovery path.
+                                       '-p', 'reloc.kiss.max_target_points:=10',
                                        '-p', 'runtime.still_dropout_max_sec:=3.0',
                                        # Short hold: a command expires well before the IMU timeout.
                                        '-p', 'still.cmd_hold_sec:=0.3'],
                                        stdout=log, stderr=log)
             rclpy.init()
             node = rclpy.create_node('dropout_smoke')
+            initial_pub = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
             odoms, states = [], []
             node.create_subscription(Odometry, '/hikari_loc/odom', odoms.append, 10)
             node.create_subscription(Int32, '/hikari_loc/loc_state', lambda msg: states.append(msg.data), 10)
@@ -402,9 +405,22 @@ class LocalizationSmoke(unittest.TestCase):
                 self.assertNotIn(3, states[mark:], 'motion during a dropout must not be DEGRADED')
                 self.assertIn('[Loc] LOST: sensor timeout, imu_age', node_log())
                 count = len(odoms)
+                offset = len(node_log())
+                # Unobserved motion invalidates both local references. Even
+                # though the startup origin fits perfectly, it is off limits.
+                spin_for(3, True)
+                self.assertEqual(len(odoms), count)
+                self.assertEqual(states[-1], 5)
+                self.assertNotIn('origin candidate', node_log()[offset:])
+                pose = PoseWithCovarianceStamped()
+                pose.header.frame_id = 'map'
+                pose.pose.pose.position.x, pose.pose.pose.position.y, pose.pose.pose.position.z = 2., -1., .6
+                pose.pose.pose.orientation.z = math.sin(YAW/2)
+                pose.pose.pose.orientation.w = math.cos(YAW/2)
+                initial_pub.publish(pose)
                 spin_for(20, True, until=lambda: len(odoms) > count and states[-1] == 2)
-                self.assertGreater(len(odoms), count, 'must relocalize after LOST')
-                self.assertIn('last pose candidate 1/1 PASS', node_log())
+                self.assertGreater(len(odoms), count, 'manual pose must override recovery wait')
+                self.assertIn('initialpose candidate 1/1 PASS', node_log()[offset:])
                 check_pose()
                 spin_for(2, True)   # ZUPT / hold engage again
 

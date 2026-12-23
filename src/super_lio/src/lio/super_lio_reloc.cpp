@@ -148,6 +148,7 @@ void SuperLIOReLoc::init(){
               << RESET;
     data_wrapper_->setResetMapHandler([this](std::string& msg) { return resetMapToOrigin(msg); });
     data_wrapper_->setStandbyHandler([this]() {
+      clearRecovery();
       alignment_valid_ = false;
       finishMapUpdate(true);
       if (!map_updater_) return;
@@ -166,7 +167,21 @@ void SuperLIOReLoc::init(){
 }
 
 
+void SuperLIOReLoc::clearRecovery() {
+  recovery_ = {};
+  verified_pose_.reset();
+  tracked_ = skip_local_ = false;
+  cold_start_attempts_ = 0;
+}
+
 void SuperLIOReLoc::Reset() {
+  // SuperLIO::Reset clears wheel history. Record a blind move first.
+  const auto& timeline = data_wrapper_->motionTimeline();
+  if (std::max(timeline.command, timeline.wheel_motion) > recovery_.stamp()) recovery_.invalidate();
+  if (!timeline.stationarySince(verified_stamp_)) verified_pose_.reset();
+  verify_prior_.reset();
+  verify_runtime_ = false;
+  tracking_decision_ = RecoveryTrack::Decision::Accept;
   alignment_valid_ = false;
   finishMapUpdate(true);
   auto fixed_map = point_map_;
@@ -178,7 +193,8 @@ void SuperLIOReLoc::Reset() {
   init_frame_count_ = 0;
   init_obs_data_->clear();
   has_init_pose_ = false;
-  cold_start_attempts_ = 0;
+  if (!verify_failed_ && !pending_anchor_) cold_start_attempts_ = 0;
+  pending_anchor_ = false;
   moving_windows_ = 0;
   wheel_fusion_ = {};
   scan_motion_ = {};
@@ -196,9 +212,8 @@ void SuperLIOReLoc::Reset() {
 bool SuperLIOReLoc::coldStartArmed() const {
   const auto& options = data_wrapper_->relocOptions();
   const int max_attempts = options.cold_start.max_attempts;
-  // Any guess source arms it: KISS, the origin prior, or this run's last GOOD pose.
-  const bool last_pose = options.last_pose.enable && has_last_good_pose_;
-  return options.cold_start.enable && (kiss_ || options.origin_prior.enable || last_pose) &&
+  const bool local = options.last_pose.enable && !skip_local_ && (verified_pose_ || recovery_.prior());
+  return options.cold_start.enable && (kiss_ || (!tracked_ && options.origin_prior.enable) || local) &&
          (max_attempts == 0 || cold_start_attempts_ < max_attempts);
 }
 
@@ -322,6 +337,18 @@ void SuperLIOReLoc::onMeasure() {
     innovation = (velocity - kf_->PredictBodyVelocity(wheel.T_imu_chassis, omega_imu)).norm();
   }
   const double end = measures_.lidar.end_time;
+  recovery_motion_.reset();
+  if (wheel.fresh && stats.valid) {
+    if (wheel.still && stats.gyro_mean <= options.still.max_gyro_mean &&
+        stats.gyro_std <= options.still.max_gyro_std) {
+      recovery_motion_ = RecoveryMotion{Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
+    } else if (!wheel.still && wheel.has_extrinsic) {
+      recovery_motion_ = RecoveryMotion::moving(velocity.cast<double>(), wheel.wz,
+          wheel.T_imu_chassis.R_.cast<double>(), wheel.T_imu_chassis.t_.cast<double>(),
+          omega_imu.cast<double>(), w);
+    }
+  }
+  if (!pending_anchor_) recovery_.propagate(end, recovery_motion_, options);
   const MotionInput input{end, cmd == ROSWrapper::CmdState::kIdle, stats.valid,
                           imuStill(stats), state.v.norm(), yaw_rate, innovation};
   motion_ = wheel_fusion_.decide(wheel, data_wrapper_->motionTimeline(), input, options);
@@ -397,16 +424,28 @@ bool SuperLIOReLoc::verifyScan(const NavState& state, std::size_t matched) {
   verify_min_ratio_ = std::min(verify_min_ratio_, ratio);
   verify_max_drift_ = std::max(verify_max_drift_, drift);
   verify_max_speed_ = std::max(verify_max_speed_, speed);
-  LOG(INFO) << " ---> [Verify] scan " << verify.frames - verify_left_ + 1 << "/" << verify.frames << ": match "
+  const int frames = verify_runtime_ ? std::max(1, verify.frames) : verify.frames;
+  LOG(INFO) << " ---> [Verify] scan " << frames - verify_left_ + 1 << "/" << frames << ": match "
             << matched << "/" << scan_points << " (" << ratio << "), drift " << drift << " m"
             << (verify_check_drift_ ? " drift checked" : "") << ", |v| " << speed << " m/s";
-  const char* reason = ratio < verify.min_match_ratio                          ? "match ratio"
-                       : verify_check_drift_ && drift > verify.max_still_drift   ? "drift while still"
+  const double limit = verify_runtime_
+      ? std::min(verify.max_still_drift, data_wrapper_->relocOptions().recovery.max_still_drift)
+      : verify.max_still_drift;
+  const bool wheel_conflict = verify_runtime_ && recovery_motion_ &&
+      (state.R.R_.transpose().cast<double>() * state.v.cast<double>() -
+       recovery_motion_->velocity).norm() > data_wrapper_->relocOptions().recovery.max_velocity_error;
+  const bool unreachable = verify_prior_ &&
+      !verify_prior_->accepts(state.GetSE3().matrix().cast<double>());
+  const char* reason = verify_runtime_ && motion_.motion_confirmed             ? "motion during recovery"
+                       : wheel_conflict                                         ? "wheel velocity conflict"
+                       : unreachable                                            ? "outside recovery prior"
+                       : ratio < verify.min_match_ratio                          ? "match ratio"
+                       : verify_check_drift_ && drift > limit                     ? "drift while still"
                        : speed > verify.max_speed                              ? "speed"
                                                                                : nullptr;
   if (!reason) return true;
   LOG(WARNING) << RED << " ---> [Verify] failed (" << reason << "): match " << ratio << " (min "
-               << verify.min_match_ratio << "), drift " << drift << " m (max " << verify.max_still_drift
+               << verify.min_match_ratio << "), drift " << drift << " m (max " << limit
                << (verify_check_drift_ ? ", checked" : ", moving: not checked") << "), |v| " << speed << " m/s (max "
                << verify.max_speed << "); pose discarded, initializing again" << RESET;
   return false;
@@ -557,6 +596,7 @@ bool SuperLIOReLoc::kf_init(){
     mean_acce = V3::Zero();
     flg_get_init_guess_ = false;
     has_init_pose_ = true;
+    cold_start_attempts_ = 0;
     if (data_wrapper_->localization()) data_wrapper_->setLocState(1);
     return false;
   }
@@ -648,9 +688,33 @@ bool SuperLIOReLoc::kf_init(){
     const bool manual = has_init_pose_;
     if (!completed) {
       if (!manual) ++cold_start_attempts_;
-      AlignmentInput input{data_wrapper_->relocOptions(), std::exchange(init_obs_data_,
-          pcl::make_shared<PointCloudType>()), g_lidar_imu, manual ? re_init_pose_ : last_good_pose_,
-          rot, manual, has_last_good_pose_, cold_start_attempts_, ndt_, genz_, fc_, kiss_};
+      const auto& options = data_wrapper_->relocOptions();
+      const double stamp = measures_.lidar.end_time;
+      const auto& timeline = data_wrapper_->motionTimeline();
+      verify_runtime_ = tracked_ && !manual;
+      verify_prior_.reset();
+      // A command or motion during a blind interval invalidates dead reckoning.
+      if (verify_runtime_ && options.last_pose.enable && recovery_.current(stamp, options) &&
+          std::max(timeline.command, timeline.wheel_motion) <= recovery_.stamp()) {
+        verify_prior_ = recovery_.prior();
+      }
+      const bool recent = verified_pose_ && stamp >= verified_stamp_ &&
+                          stamp - verified_stamp_ <= options.recovery.max_age;
+      const auto search = recoverySearch(verify_runtime_, options.last_pose.enable && !skip_local_,
+          verify_prior_.has_value(), recent && timeline.stationarySince(verified_stamp_), bool(kiss_));
+      if (verify_prior_) {
+        LOG(INFO) << "[Reloc] trusted prediction p=[" << verify_prior_->pose.topRightCorner<3,1>().transpose()
+                  << "] radius=" << verify_prior_->radius << " m";
+      }
+      if (search == Search::Wait) {
+        LOG(WARNING) << "[Reloc] no valid runtime prior or global matcher; waiting for /initialpose";
+        skip_local_ = true;
+        data_wrapper_->setLocState(5);
+        return false;
+      }
+      AlignmentInput input{options, std::exchange(init_obs_data_, pcl::make_shared<PointCloudType>()),
+          g_lidar_imu, manual ? re_init_pose_ : verified_pose_.value_or(SE3()),
+          rot, manual, search, verify_prior_, cold_start_attempts_, ndt_, genz_, fc_, kiss_};
       alignment_valid_ = true;
       alignment_scan_end_ = measures_.lidar.end_time;
       alignment_ = std::async(std::launch::async, &SuperLIOReLoc::alignToMap, std::move(input));
@@ -744,7 +808,8 @@ bool SuperLIOReLoc::kf_init(){
   if (data_wrapper_->localization()) {
     // Not GOOD yet: the first scans after the alignment stall must confirm the pose.
     const auto& verify = data_wrapper_->relocOptions().verify;
-    verify_left_ = verify.frames;
+    verify_left_ = verify_runtime_ ? std::max(1, verify.frames) : verify.frames;
+    pending_anchor_ = true;
     verify_anchor_ = state.p;
     scan_motion_.reset(measures_.lidar.end_time, kf_->GetNavState());
     verify_check_drift_ = true;
@@ -779,8 +844,7 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
 
   Eigen::Matrix4d T;
   Selection selection = Selection::kNone;
-  // Set only when the last-pose candidate is the one accepted below; a manual
-  // or origin / KISS pose that fails verification must not drop the cached one.
+  // Failed manual or global verification must not retire the local seed.
   AlignmentResult result;
   if (input.manual) {
     // /initialpose denotes map<-lidar, while the query is in IMU.
@@ -791,7 +855,12 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
     Eigen::Matrix4d T_level_imu = Eigen::Matrix4d::Identity();
     T_level_imu.block<3, 3>(0, 0) = input.level_rot.cast<double>();
 
-    if (options.last_pose.enable && input.has_last_pose) {
+    if (input.search == Search::Predicted) {
+      const auto guesses = input.prior->seeds(T_level_imu.topLeftCorner<3,3>());
+      selection = selectCandidate(input, query, guesses, options.last_pose.max_delta_trans,
+                                  options.last_pose.max_delta_rot_deg, 1, "predicted", T);
+      result.from_last_pose = selection == Selection::kAccepted;
+    } else if (input.search == Search::Verified) {
       // Position and yaw from the last GOOD pose, roll/pitch from this window's gravity.
       const Eigen::Matrix3d R_map_level =
           input.guess.R_.cast<double>() * T_level_imu.block<3, 3>(0, 0).transpose();
@@ -805,7 +874,7 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
     }
 
     const auto& origin = options.origin_prior;
-    if (selection == Selection::kNone && origin.enable) {
+    if (input.search == Search::Startup && selection == Selection::kNone && origin.enable) {
       std::vector<Eigen::Matrix4d> guesses;
       for (double yaw = 0; yaw < 360.0 - 1e-6; yaw += origin.yaw_step_deg) {
         Eigen::Matrix4d T_map_level = Eigen::Matrix4d::Identity();
@@ -865,6 +934,11 @@ SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
     FcGate::Report report;
     if (input.genz->Refine(query, refined, refined))
       report = input.fc->Check(query, guesses[i], refined, max_delta_trans, max_delta_rot_deg);
+    if (input.prior && !input.prior->accepts(refined)) {
+      LOG(INFO) << "[Reloc] " << label << " candidate " << i + 1 << " outside recovery prior: "
+                << input.prior->distance(refined) << " m, " << input.prior->rotation(refined) << " deg";
+      report.pass = false;
+    }
     const Eigen::Vector3d t = refined.block<3, 1>(0, 3);
     LOG(INFO) << (report.pass ? GREEN : RED) << " ---> [FC-Init] " << label << " candidate "
               << i + 1 << "/" << guesses.size() << (report.pass ? " PASS" : " REJECT")
@@ -873,7 +947,17 @@ SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
   }
   if (passed.empty()) return Selection::kNone;
 
-  const auto best = std::max_element(passed.begin(), passed.end(), [](const auto& a, const auto& b) {
+  // Preserve the startup ordering. In recovery, rank geometrically valid
+  // hypotheses by agreement with independent odometry before the wall score.
+  const auto best = std::max_element(passed.begin(), passed.end(), [&](const auto& a, const auto& b) {
+    if (input.prior) {
+      const auto& prior = *input.prior;
+      auto cost = [&](const auto& candidate) {
+        return prior.distance(candidate.T) / prior.radius + prior.rotation(candidate.T) / prior.angle_deg;
+      };
+      const double ca = cost(a), cb = cost(b);
+      if (ca != cb) return ca > cb;
+    }
     return a.report.wall_inlier_ratio < b.report.wall_inlier_ratio;
   });
   for (const auto& other : passed) {
@@ -897,11 +981,11 @@ SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
 
 
 void SuperLIOReLoc::dropLastPoseGuess() {
-  // Do not offer the same guess again: the next cold start goes to origin prior / KISS.
-  if (!init_from_last_pose_ || !has_last_good_pose_) return;
-  has_last_good_pose_ = false;
+  // Keep the independent reachability check even when switching to KISS.
+  if (!init_from_last_pose_) return;
+  skip_local_ = true;
   init_from_last_pose_ = false;
-  LOG(WARNING) << YELLOW << " ---> [Reloc] last pose rejected while verifying; not tried again" << RESET;
+  LOG(WARNING) << "[Reloc] last pose rejected while verifying; skipping local seeds";
 }
 
 
@@ -1231,6 +1315,9 @@ bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
   new_ndt->setResolution(1.0);
   new_ndt->setInputTarget(restored_map);
 
+  // Restoring the map must not turn a running session into a startup.
+  recovery_ = {};
+  verified_pose_.reset();
   point_map_ = restored_map;
   rebuildFixedIndex(vehicle_points_);
   if (!layer_cloud_.empty()) {
@@ -1256,11 +1343,44 @@ bool SuperLIOReLoc::resetMapToOrigin(std::string& message) {
   return true;
 }
 
+void SuperLIOReLoc::checkTracking() {
+  tracking_decision_ = RecoveryTrack::Decision::Accept;
+  if (pending_anchor_ || data_wrapper_->locState() != 2) return;
+  const auto& options = data_wrapper_->relocOptions();
+  const auto state = kf_->GetNavState();
+  const auto pose = state.GetSE3().matrix().cast<double>().eval();
+  tracking_decision_ = recovery_.check(pose, state.v.cast<double>(), recovery_motion_, options);
+  if (tracking_decision_ != RecoveryTrack::Decision::Accept) {
+    LOG(WARNING) << "[Reloc] wheel/pose conflict, speed=" << state.v.norm()
+                 << " m/s, suppressing scan";
+  }
+
+  const auto& m = options.map_update;
+  int matched = 0, base = 0, walls = 0;
+  double errors = 0;
+  for (std::size_t i = 0; i < effect_knn_num_; ++i) {
+    const auto idx = effect_knn_idxs_[i];
+    if (!effect_mask_[idx]) continue;
+    ++matched;
+    if (!effect_base_mask_[idx]) continue;
+    ++base;
+    if (std::abs(abcd_vec_[idx][2]) < 0.65) ++walls;
+    errors += effect_errors_[idx] * effect_errors_[idx];
+  }
+  const bool supported = matched >= std::max(10, m.min_matched_points) &&
+      matched >= m.min_match_ratio * ds_undistort_->size() &&
+      base >= m.min_base_matched && base >= m.min_base_ratio * matched &&
+      walls >= m.min_base_wall_matched && errors <= base * m.max_match_rmse * m.max_match_rmse;
+  recovery_.observe(pose, supported, recovery_motion_ &&
+                    (motion_.apply_standstill || motion_.motion_confirmed), options);
+}
+
 void SuperLIOReLoc::UpdateMap() {
   if (data_wrapper_->localization()) {
     scan_motion_.finish(motion_, measures_.lidar.end_time, kf_->GetNavState(),
                         data_wrapper_->relocOptions(), scan_omega_);
-    if (map_job_.valid()) return;
+    checkTracking();
+    if (tracking_decision_ != RecoveryTrack::Decision::Accept || map_job_.valid()) return;
     updateVehicleLayer();
     updateDynamicMap();
     return;
@@ -1299,10 +1419,15 @@ void SuperLIOReLoc::Output() {
     std::size_t matched = 0;
     for (std::size_t i = 0; i < effect_knn_num_; ++i)
       if (effect_mask_[effect_knn_idxs_[i]]) ++matched;
-    if (!state.p.allFinite() || !state.R.R_.allFinite() || matched < 10) {
+    if (tracking_decision_ == RecoveryTrack::Decision::Lost) {
+      LOG(WARNING) << "[Loc] LOST: sustained wheel/pose conflict";
+      data_wrapper_->setLocState(4);
+      return;
+    }
+    if (!state.p.allFinite() || !state.R.R_.allFinite() || !state.v.allFinite() || matched < 10) {
       if (data_wrapper_->locState() != 4) {
         LOG(WARNING) << RED << " ---> [Loc] LOST: "
-                     << (state.p.allFinite() && state.R.R_.allFinite() ? "" : "non-finite state, ")
+                     << (state.p.allFinite() && state.R.R_.allFinite() && state.v.allFinite() ? "" : "non-finite state, ")
                      << "matched " << matched << "/" << effect_knn_num_ << " points (min 10), p=["
                      << state.p.transpose() << "]" << RESET;
       }
@@ -1311,6 +1436,7 @@ void SuperLIOReLoc::Output() {
       if (verify_left_ > 0) dropLastPoseGuess();
       return;
     }
+    if (tracking_decision_ == RecoveryTrack::Decision::Suspect) return;
     if (verify_left_ > 0) {
       // Publish nothing until the window passes: downstream must not act on it.
       if (!verifyScan(state, matched)) {
@@ -1326,8 +1452,18 @@ void SuperLIOReLoc::Output() {
     }
     // DEGRADED is left by the input watchdog once this output is out.
     if (data_wrapper_->locState() != 3) data_wrapper_->setLocState(2);
-    last_good_pose_ = SE3(state.R, state.p);
-    has_last_good_pose_ = true;
+    if (pending_anchor_) {
+      pending_anchor_ = false;
+      verified_pose_ = state.GetSE3();
+      verified_stamp_ = measures_.lidar.end_time;
+      recovery_ = {};
+      if (recovery_motion_ && (motion_.apply_standstill || motion_.motion_confirmed))
+        recovery_.seed(verified_pose_->matrix().cast<double>(), verified_stamp_, data_wrapper_->relocOptions());
+      tracked_ = true;
+      cold_start_attempts_ = 0;
+      skip_local_ = verify_runtime_ = init_from_last_pose_ = false;
+      verify_prior_.reset();
+    }
   }
   data_wrapper_->pub_odom(state);
 

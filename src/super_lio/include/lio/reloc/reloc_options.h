@@ -9,12 +9,8 @@ namespace LI2Sup {
 
 /// Fixed-map initialization pipeline (localization mode only):
 ///   /initialpose : guess                      -> NDT coarse -> GenZ-ICP -> FC
-///   cold start   : 0. last GOOD pose, if there was one (after LOST)
-///                                              -> NDT coarse -> GenZ-ICP -> FC
-///                  1. if it does not pass: map-origin prior (yaw sweep)
-///                                              -> NDT coarse -> GenZ-ICP -> FC
-///                  2. only if no origin hypothesis passes:
-///                     KISS-Matcher Top-K guesses -> NDT coarse -> GenZ-ICP -> FC
+///   startup     : origin yaw sweep, then KISS
+///   after LOST  : trusted local prediction or recent verified pose, then KISS
 /// All poses are T_map_imu; the query cloud is the accumulated init window.
 struct RelocOptions {
   struct ColdStart {
@@ -125,15 +121,23 @@ struct RelocOptions {
     } update;
   } vehicle;
 
-  /// After LOST the robot is normally still where it was last tracked (a sensor
-  /// dropout while parked), which can be far from the map origin and in a view
-  /// KISS cannot solve. The cold start therefore first tries the last GOOD pose
-  /// of this run (position and yaw; roll/pitch from gravity).
+  /// Local seeds during recovery only. Distances also cap the independent
+  /// reachability check applied to refined global hypotheses.
   struct LastPose {
     bool enable = true;
     double max_delta_trans = 1.0;       // FC: allowed distance from the last pose
     double max_delta_rot_deg = 15.0;    // FC: allowed rotation from the last pose
   } last_pose;
+
+  struct Recovery {
+    double base_radius = 0.5;           // m, before accumulated wheel travel
+    double travel_error = 0.10;         // extra m per metre of integrated travel
+    double max_age = 30.0;              // s since last trusted correction
+    double max_velocity_error = 0.25;   // m/s, corrected IMU vs independent wheel prediction
+    int conflict_frames = 3;
+    int trust_frames = 5;
+    double max_still_drift = 0.08;      // m, additional check during runtime recovery
+  } recovery;
 
   /// Devices usually power up near where the map was started (map origin), so
   /// the cold start first tries that position with a set of yaw hypotheses.

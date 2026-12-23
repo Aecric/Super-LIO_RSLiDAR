@@ -14,6 +14,7 @@
 #include "super_lio.h"
 #include "lio/reloc/dynamic_map_updater.h"
 #include "lio/reloc/motion_policy.h"
+#include "lio/reloc/recovery.h"
 #include "lio/reloc/fc_gate.h"
 #include "lio/reloc/genz_refiner.h"
 #include "lio/reloc/kiss_global_matcher.h"
@@ -55,7 +56,8 @@ private:
     BASIC::SE3 guess;
     BASIC::M3 level_rot;
     bool manual;
-    bool has_last_pose;
+    Search search;
+    std::optional<RecoveryPrior> prior;
     int attempt;
     Ndt::Ptr ndt;
     std::shared_ptr<GenzRefiner> genz;
@@ -110,7 +112,7 @@ private:
   void holdPose();
   /// One scan of the post-acceptance window (reloc.verify); false discards the pose.
   bool verifyScan(const NavState& state, std::size_t matched);
-  /// The pose being verified came from the last GOOD pose and failed: forget it.
+  /// After a failed local verification try a different source.
   void dropLastPoseGuess();
   /// Localization: rebuild the search index from the fixed map plus extra
   /// points in the map frame (the modeled vehicle; empty = fixed map only).
@@ -139,10 +141,19 @@ private:
   std::shared_ptr<FcGate> fc_;
   pcl::NormalDistributionsTransform<BASIC::PointType, BASIC::PointType>::Ptr ndt_;
   int cold_start_attempts_ = 0;
-  // Last pose reported GOOD (T_map_imu): the first cold start guess. Survives Reset().
-  bool has_last_good_pose_ = false;
-  BASIC::SE3 last_good_pose_;
-  bool init_from_last_pose_ = false;  // the pose being verified came from it
+  // Survive a tracking reset, never a new session. The verified fallback
+  // is a seed only, not independent evidence that the robot has not moved.
+  RecoveryTrack recovery_;
+  std::optional<RecoveryMotion> recovery_motion_;
+  std::optional<RecoveryPrior> verify_prior_;
+  std::optional<BASIC::SE3> verified_pose_;
+  double verified_stamp_ = -1;
+  bool pending_anchor_ = false;
+  bool tracked_ = false, skip_local_ = false, verify_runtime_ = false;
+  RecoveryTrack::Decision tracking_decision_ = RecoveryTrack::Decision::Accept;
+  void checkTracking();
+  void clearRecovery();
+  bool init_from_last_pose_ = false;
   // Welford sums of squared deviations over the init window (per axis).
   BASIC::V3 init_m2_gyro_ = BASIC::V3::Zero();
   BASIC::V3 init_m2_acce_ = BASIC::V3::Zero();

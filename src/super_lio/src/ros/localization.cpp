@@ -118,6 +118,20 @@ void ROSWrapper::setupLocalization() {
   u.clear_topic = declare_parameter<std::string>("vehicle.update.clear_topic", u.clear_topic);
   u.margin = declare_parameter<double>("vehicle.update.margin", u.margin);
   u.min_range = declare_parameter<double>("vehicle.update.min_range", u.min_range);
+  auto& recovery = r.recovery;
+  recovery.base_radius = declare_parameter("reloc.recovery.base_radius", recovery.base_radius);
+  recovery.travel_error = declare_parameter("reloc.recovery.travel_error", recovery.travel_error);
+  recovery.max_age = declare_parameter("reloc.recovery.max_age", recovery.max_age);
+  recovery.max_velocity_error = declare_parameter("reloc.recovery.max_velocity_error", recovery.max_velocity_error);
+  recovery.conflict_frames = declare_parameter("reloc.recovery.conflict_frames", recovery.conflict_frames);
+  recovery.trust_frames = declare_parameter("reloc.recovery.trust_frames", recovery.trust_frames);
+  recovery.max_still_drift = declare_parameter("reloc.recovery.max_still_drift", recovery.max_still_drift);
+  const auto positive = [](double v) { return std::isfinite(v) && v > 0; };
+  if (!positive(recovery.base_radius) || !positive(recovery.max_age) ||
+      !positive(recovery.max_velocity_error) || !positive(recovery.max_still_drift) ||
+      !std::isfinite(recovery.travel_error) || recovery.travel_error < 0 ||
+      recovery.conflict_frames < 1 || recovery.trust_frames < 1)
+    throw std::runtime_error("Invalid reloc.recovery parameters");
   r.last_pose.enable = declare_parameter<bool>("reloc.last_pose.enable", r.last_pose.enable);
   r.last_pose.max_delta_trans = declare_parameter<double>("reloc.last_pose.max_delta_trans", r.last_pose.max_delta_trans);
   r.last_pose.max_delta_rot_deg = declare_parameter<double>("reloc.last_pose.max_delta_rot_deg", r.last_pose.max_delta_rot_deg);
@@ -243,7 +257,7 @@ void ROSWrapper::setupLocalization() {
                                         u.clear_topic.empty() || u.margin < 0 || u.min_range < 0)) ||
       r.verify.min_match_ratio < 0 || r.verify.min_match_ratio > 1 ||
       r.verify.max_still_drift <= 0 || r.verify.max_speed <= 0 ||
-      r.last_pose.max_delta_trans <= 0 || r.last_pose.max_delta_rot_deg <= 0 ||
+      !positive(r.last_pose.max_delta_trans) || !positive(r.last_pose.max_delta_rot_deg) ||
       r.origin_prior.yaw_step_deg <= 0 || r.origin_prior.yaw_step_deg > 360 ||
       r.origin_prior.max_delta_trans <= 0 || r.kiss.min_agreeing_candidates < 1 || r.genz.map_voxel <= 0 ||
       r.genz.max_points_per_voxel < 1 || r.genz.max_iterations < 1 || r.genz.coarse_max_corr <= 0 ||

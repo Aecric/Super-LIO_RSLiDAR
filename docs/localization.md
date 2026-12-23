@@ -35,13 +35,22 @@ ros2 launch super_lio loclite.launch.py \
 初始化在设备**静止**时累积 10 帧点云与 IMU（重力拉平），对每个候选位姿执行 NDT 粗配 → [GenZ-ICP](https://github.com/cocel-postech/genz-icp) 精配 → **FC 假阳性屏障**，通过后开始跟踪。候选来源：
 
 1. **`/initialpose`**（RViz 2D Pose Estimate）：给出 **map ← lidar_frame** 初值，随时可发，会打断正在进行的冷启动。
-2. **冷启动**（没有初值时自动进行：启动、LOST 之后、重新启用之后）：
-   - 先假设设备在**地图原点（建图起点）**附近：在 `reloc.origin_prior.{x,y,z}`（默认 0）按 `yaw_step_deg`（默认 45°，共 8 个）枚举 yaw 假设；
-   - 原点假设都未通过 FC 时，再用 [KISS-Matcher](https://github.com/MIT-SPARK/KISS-Matcher) 对整张固定图做无先验全局配准（Quatro 4-DoF，每个 `reloc.kiss.voxel_sizes` 出一个候选）。
+2. **开机与重新启用**。先以 `reloc.origin_prior.{x,y,z}` 为中心枚举航向，默认每 45° 一个初值。没有通过的候选时，再用 [KISS-Matcher](https://github.com/MIT-SPARK/KISS-Matcher) 在整张固定图上搜索。
+3. **运行中 LOST**。本次启用期间已完成初始化后，自动恢复跳过原点搜索。优先围绕可信位置推算的中心搜索三个航向，俯仰和横滚取自当前重力方向。缺少连续推算时，仅在最近通过初始化验证的位置仍在有效期内且之后没有运动证据时，使用该位置作单个初值。局部匹配没有通过时尝试 KISS。局部结果在跟踪验证阶段失败后，下一轮跳过局部初值，仍用有效预测检查全局候选。没有可用来源时等待 `/initialpose`。手动初值可覆盖自动恢复，成功后重新建立参考。
+
+### 可信位置与恢复验证
+
+- 定位器按激光扫描结束时间选择轮速样本。使用底盘到 IMU 的外参、杆臂和去偏陀螺仪推算 IMU 位姿，避免用发生漂移的滤波速度积分。轮速过期、运动时缺少外参、角速度矛盾、扫描逆序或间隔超过 0.5 秒时撤销推算。跟踪重置保留有效参考，停用或恢复出厂地图时清除。
+- 启用 `reloc.last_pose.enable` 时，预测中心允许的平移误差为 `min(last_pose.max_delta_trans, recovery.base_radius + recovery.travel_error × 累计轮速路程)`，默认从 0.5 m 增长到最多 1 m。旋转误差上限由 `reloc.last_pose.max_delta_rot_deg` 控制。局部和 KISS 候选都要通过该检查。参考在 `reloc.recovery.max_age` 秒后过期，默认 30 秒。
+- 可信参考只在可靠轮速和 IMU 支持下刷新。连续 `reloc.recovery.trust_frames` 帧（默认 5 帧）满足基图匹配要求才允许刷新。复用 `map_update` 下的匹配数、比例、基图墙面数和 RMSE 阈值，即使关闭地图写入也生效。停车期间不跟随小幅连续漂移移动参考点。
+- 车辆速度与轮速推算的 IMU 速度相差超过 `reloc.recovery.max_velocity_error`（默认 0.25 m/s），或位姿超出有效推算范围时，暂停该帧地图采集和定位输出。连续 `reloc.recovery.conflict_frames` 帧（默认 3 帧）冲突触发 LOST。
+- 运行中自动恢复至少验证 1 帧，默认 10 帧。验证时检测到确认运动、速度矛盾或超出有效预测范围会拒绝结果。静止漂移上限取 `reloc.verify.max_still_drift` 与 `reloc.recovery.max_still_drift`（默认 0.08 m）中较小者。开机和手动验证沿用原阈值。
+
+建议用同一份地图和带时间戳的激光、IMU、轮速、TF 及运动指令回放，对照固定地标检查恢复误差。覆盖倒车停车、原地转向、轮速中断、打滑和人工搬运。若车辆被外力搬动或轮速失真，独立推算也可能失效，应核实全局结果或提供人工初值。
 
 FC 对精配结果逐项检查，全部通过才接受：0.3 m 内点率 ≥ 0.85、墙面带（传感器高度 −0.5～+1.0 m，排除地面和天花板）内点率 ≥ 0.8、有观测的 45° 扇区覆盖率 ≥ 0.5、内点 RMSE ≤ 0.08 m、相对候选初值的位移/转角不超限。若多个候选都通过但彼此相距 > 1 m 或 > 10°，判为对称歧义，整个窗口放弃（不再退到 KISS）并用下一窗口重试；KISS 还要求至少 `reloc.kiss.min_agreeing_candidates`（默认 2）个候选通过且一致，避免退化场景里单个候选碰巧对上。冷启动失败会持续重试（`reloc.cold_start.max_attempts`，0 = 不限），运动中累积的点云通常过不了 FC，因此设备需静止等待；状态为 1（INIT）。日志前缀 `[FC-Init]` 会列出每个候选的各项指标。
 
-默认阈值来自一条 Mid360 bag 与同一次建图的地图（真匹配 1.0 / 1.0 / 0.05 m，最强错匹配 0.875 / 0.77 / 0.10 m）；跨天、场景有变化的地图会让真匹配内点率下降，请用实际地图 + bag 复核后再调 `reloc.fc.*`。整图 KISS 的目标点数上限为 `reloc.kiss.max_target_points`（0.2 m 降采样后），超出时只用原点先验。
+默认阈值来自一条 Mid360 bag 与同一次建图的地图（真匹配 1.0 / 1.0 / 0.05 m，最强错匹配 0.875 / 0.77 / 0.10 m）；跨天、场景有变化的地图会让真匹配内点率下降，请用实际地图 + bag 复核后再调 `reloc.fc.*`。整图 KISS 的目标点数上限为 `reloc.kiss.max_target_points`（0.2 m 降采样后），超出时禁用 KISS。
 
 ```bash
 ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
@@ -95,7 +104,7 @@ ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
 | 2 | 3 | 静止时 IMU / 雷达超时（打印 WARNING） |
 | 3 | 2 | 数据恢复且已输出一帧有效跟踪结果 |
 | 3 | 4 | 收到运动指令，或断流超过 `runtime.still_dropout_max_sec`；恢复后的首帧匹配 < 10 点同样进入 4 |
-| 4 | 5 | 下一处理周期重置滤波器；若冷启动仍可用随即进入 1 自动重定位（先试本次运行最后一次 GOOD 位姿 `reloc.last_pose.*`，不通过再试原点先验与 KISS），否则等待 `/initialpose` |
+| 4 | 5 | 下一处理周期重置滤波器；若冷启动仍可用随即进入 1 自动重定位（运行中先尝试可信局部初值，再尝试 KISS，不回到原点搜索），否则等待 `/initialpose` |
 | 任意 | 1 | 收到新的 `/initialpose`：重置后重新配准 |
 | 任意 | 5 | `set_active` 停用 |
 - 姿态保持（`hold`）在状态 2 / 3 下运行，车旁地图更新与 `map_update` 场景改图只在状态 2 下运行，避免把未验证或已丢失的位姿写入结果。
