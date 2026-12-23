@@ -721,8 +721,19 @@ bool SuperLIOReLoc::kf_init(){
         data_wrapper_->setLocState(5);
         return false;
       }
+      SE3 guess = verified_pose_.value_or(SE3());
+      if (manual) {
+        const auto converted = data_wrapper_->initialImuPose(re_init_pose_, rot);
+        if (!converted) {
+          imu_cout = init_frame_count = 0;
+          init_obs_data_->clear();
+          return false;
+        }
+        guess = *converted;
+        LOG(INFO) << "[Reloc] manual map <- IMU seed " << guess.matrix();
+      }
       AlignmentInput input{options, std::exchange(init_obs_data_, pcl::make_shared<PointCloudType>()),
-          g_lidar_imu, manual ? re_init_pose_ : verified_pose_.value_or(SE3()),
+          g_lidar_imu, guess,
           rot, manual, search, verify_prior_, cold_start_attempts_, ndt_, genz_, fc_, kiss_};
       alignment_valid_ = true;
       alignment_scan_end_ = measures_.lidar.end_time;
@@ -815,9 +826,10 @@ bool SuperLIOReLoc::kf_init(){
   }
 
   if (data_wrapper_->localization()) {
-    // Not GOOD yet: the first scans after the alignment stall must confirm the pose.
+    // Only a fresh, accepted first-sweep origin result can publish immediately.
     const auto& verify = data_wrapper_->relocOptions().verify;
-    verify_left_ = verify_runtime_ ? std::max(1, verify.frames) : verify.frames;
+    const bool direct = completed && completed->direct_origin;
+    verify_left_ = direct ? 0 : (verify_runtime_ ? std::max(1, verify.frames) : verify.frames);
     pending_anchor_ = true;
     verify_anchor_ = state.p;
     scan_motion_.reset(measures_.lidar.end_time, kf_->GetNavState());
@@ -827,6 +839,11 @@ bool SuperLIOReLoc::kf_init(){
     if (verify_left_ > 0)
       LOG(INFO) << YELLOW << " ---> [Verify] tracking " << verify_left_ << " scans before reporting GOOD" << RESET;
     data_wrapper_->setLocState(verify_left_ > 0 ? 1 : 2);
+    if (direct) {
+      tracked_ = true;
+      data_wrapper_->pub_odom(NavState(measures_.lidar.end_time, state.R, state.p));
+      LOG(INFO) << "[Reloc] origin accepted, published GOOD without tracking window";
+    }
   }
   return true;
 }
@@ -856,9 +873,9 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
   // Failed manual or global verification must not retire the local seed.
   AlignmentResult result;
   if (input.manual) {
-    // /initialpose denotes map<-lidar, while the query is in IMU.
+    // Already converted to map <- IMU on the ROS executor.
     selection = selectCandidate(
-        input, query, {(input.guess * input.lidar_imu.inverse()).matrix().cast<double>()},
+        input, query, {input.guess.matrix().cast<double>()},
         options.fc.max_delta_trans_manual, options.fc.max_delta_rot_deg_manual, 1, "initialpose", T);
   } else {
     Eigen::Matrix4d T_level_imu = Eigen::Matrix4d::Identity();
@@ -893,7 +910,8 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
         guesses.push_back(T_map_level * T_level_imu);
       }
       selection = selectCandidate(input, query, guesses, origin.max_delta_trans,
-                                  origin.yaw_step_deg / 2 + 10.0, 1, "origin", T);
+                                  origin.yaw_step_deg / 2 + 10.0, 1, "origin", T, origin.fast_first);
+      result.direct_origin = fastOrigin(origin.fast_first, input.attempt, selection == Selection::kAccepted);
     }
     // An ambiguous scene stays ambiguous for KISS: retry with the next window.
     if (selection == Selection::kNone && input.kiss) {
@@ -924,7 +942,7 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
 
 SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
     const AlignmentInput& input, const CloudPtr& query, const std::vector<Eigen::Matrix4d>& guesses, double max_delta_trans,
-    double max_delta_rot_deg, std::size_t min_passed, const char* label, Eigen::Matrix4d& T_map_imu) {
+    double max_delta_rot_deg, std::size_t min_passed, const char* label, Eigen::Matrix4d& T_map_imu, bool fast_origin) {
   const auto& options = input.options;
   struct Passed {
     Eigen::Matrix4d T;
@@ -952,6 +970,12 @@ SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
     LOG(INFO) << (report.pass ? GREEN : RED) << " ---> [FC-Init] " << label << " candidate "
               << i + 1 << "/" << guesses.size() << (report.pass ? " PASS" : " REJECT")
               << " t=[" << t.transpose() << "]: " << report.Describe() << RESET;
+    if (fastOrigin(fast_origin, input.attempt, report.pass)) {
+      LOG(INFO) << "[FC-Init] first passing origin seed " << i + 1 << "/" << guesses.size()
+                << ", ending yaw sweep";
+      T_map_imu = refined;
+      return Selection::kAccepted;
+    }
     if (report.pass) passed.push_back({refined, report});
   }
   if (passed.empty()) return Selection::kNone;

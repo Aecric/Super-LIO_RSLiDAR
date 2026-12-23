@@ -15,6 +15,33 @@ Matrix4d at(double x, double y, double yaw = 0) {
   return pose;
 }
 
+TEST(Recovery, BaseYawWithTiltAndTranslationRoundTrips) {
+  Matrix4d imu_base = at(0.15,-0.04,M_PI_2);
+  imu_base(2,3) = 0.25;
+  imu_base.topLeftCorner<3,3>() = Eigen::AngleAxisd(0.38,Vector3d::UnitX()).toRotationMatrix()
+      * imu_base.topLeftCorner<3,3>().eval();
+  const auto base = at(12,9,-1.77);
+  const Eigen::Matrix3d level = Eigen::AngleAxisd(-0.38,Vector3d::UnitX()).toRotationMatrix();
+  const auto imu = manualImuPose(base,imu_base,level);
+  EXPECT_TRUE((imu * imu_base).isApprox(base,1e-9));
+  const auto tilted = manualImuPose(base,imu_base,Eigen::Matrix3d::Identity());
+  const Matrix4d back = tilted * imu_base;
+  EXPECT_NEAR(std::atan2(back(1,0),back(0,0)), -1.77, 1e-9);
+  EXPECT_TRUE(back.col(3).isApprox(base.col(3)));
+  EXPECT_TRUE(manualImuPose(back,imu_base,level).isApprox(tilted,1e-9));
+}
+
+TEST(Recovery, FirstPassingYawEndsFirstOriginSweep) {
+  for (int pass = 1; pass <= 8; ++pass) {
+    int i = 1;
+    while (i <= 8 && !fastOrigin(true, 1, i == pass)) ++i;
+    EXPECT_EQ(i, pass);
+  }
+  EXPECT_FALSE(fastOrigin(true, 1, false));
+  EXPECT_FALSE(fastOrigin(true, 2, true));
+  EXPECT_FALSE(fastOrigin(false, 1, true));
+}
+
 TEST(Recovery, OriginOnlyAtStartup) {
   EXPECT_EQ(recoverySearch(false, true, false, false, true), Search::Startup);
   EXPECT_EQ(recoverySearch(true, true, true, true, true), Search::Predicted);

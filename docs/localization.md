@@ -34,8 +34,9 @@ ros2 launch super_lio loclite.launch.py \
 
 初始化在设备**静止**时累积 10 帧点云与 IMU（重力拉平），对每个候选位姿执行 NDT 粗配 → [GenZ-ICP](https://github.com/cocel-postech/genz-icp) 精配 → **FC 假阳性屏障**，通过后开始跟踪。候选来源：
 
-1. **`/initialpose`**（RViz 2D Pose Estimate）：给出 **map ← lidar_frame** 初值，随时可发，会打断正在进行的冷启动。
+1. **`/initialpose`**（RViz 2D Pose Estimate）：默认给出 **map ← base_link** 初值。消息头仍填 map。后台任务结束后优先处理新初值。
 2. **开机与重新启用**。先以 `reloc.origin_prior.{x,y,z}` 为中心枚举航向，默认每 45° 一个初值。没有通过的候选时，再用 [KISS-Matcher](https://github.com/MIT-SPARK/KISS-Matcher) 在整张固定图上搜索。
+   - 默认开启 `reloc.origin_prior.fast_first`。开机首轮原点搜索中，任意第 X 个候选首次通过 FC 即停止搜索。主线程确认结果仍有效后立即发布 GOOD 和位姿，跳过后续方向歧义比较及跟踪验证窗口。重复结构场地可能选错位置，关闭此选项可恢复完整搜索与验证。首轮未通过时，后续轮次仍执行完整搜索。手动初值、KISS 和运行中恢复不走此捷径。
 3. **运行中 LOST**。本次启用期间已完成初始化后，自动恢复跳过原点搜索。优先围绕可信位置推算的中心搜索三个航向，俯仰和横滚取自当前重力方向。缺少连续推算时，仅在最近通过初始化验证的位置仍在有效期内且之后没有运动证据时，使用该位置作单个初值。局部匹配没有通过时尝试 KISS。局部结果在跟踪验证阶段失败后，下一轮跳过局部初值，仍用有效预测检查全局候选。没有可用来源时等待 `/initialpose`。手动初值可覆盖自动恢复，成功后重新建立参考。
 
 ### 可信位置与恢复验证
@@ -57,7 +58,7 @@ ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
   '{header: {frame_id: map}, pose: {pose: {position: {x: 0.0, y: 0.0, z: 0.0}, orientation: {w: 1.0}}}}'
 ```
 
-`/initialpose` 的 z 和完整四元数都会保留；非法数值、零四元数、非地图 frame 会被拒绝。运行中可再次发送初值，暂停输出并重新验证。`lio.relocation.init_pose` 是旧重定位入口的配置，纯定位模式使用 `/initialpose`。
+`reloc.initial_pose_frame` 指定消息描述的车体坐标系。默认 base_link。若与 system.base_frame_id 相同则使用配置外参，否则查询雷达到车体的 TF（关闭轮速 TF 且车体系匹配时使用配置外参）。缺少 TF 时等待重试。二维车头方向结合 IMU 重力恢复倾角，完整三维车体姿态和位置按外参转换。旧发布端发送雷达位姿时，将该参数设为 system.lidar_frame_id 的实际值（如 livox_frame）。非法数值、零四元数、非地图 frame 会被拒绝。运行中可再次发送初值，暂停输出并重新验证。`lio.relocation.init_pose` 是旧重定位入口的配置，纯定位模式使用 `/initialpose`。
 
 `~/set_active` 服务可停用/启用传感器订阅（`loclite.launch.py` 启动时节点名为 `super_lio_loc`，即 `/super_lio_loc/set_active`；`ros2 run` 直接启动时为 `/super_lio/set_active`，与同样用 `ros2 run` 启动的建图节点同名，同时运行时需用 `--ros-args -r __node:=<name>` 改名）；重新启用后重新发送 `/initialpose`，固定地图仍保留。有效匹配不足或输入掉线后停止发布跟踪位姿，转入等待初值恢复流程。
 

@@ -133,8 +133,8 @@ class LocalizationSmoke(unittest.TestCase):
             def initial():
                 pose = PoseWithCovarianceStamped()
                 pose.header.frame_id = 'map'
-                pose.pose.pose.position.x = 2.
-                pose.pose.pose.position.y = -1.
+                pose.pose.pose.position.x = 2. - .4 * math.cos(yaw)
+                pose.pose.pose.position.y = -1. - .4 * math.sin(yaw)
                 pose.pose.pose.position.z = .6
                 pose.pose.pose.orientation.z = math.sin(yaw/2)
                 pose.pose.pose.orientation.w = math.cos(yaw/2)
@@ -296,6 +296,7 @@ class LocalizationSmoke(unittest.TestCase):
                                        '-p', 'reloc.origin_prior.yaw_step_deg:=360.0',
                                        # Force the no-global-matcher recovery path.
                                        '-p', 'reloc.kiss.max_target_points:=10',
+                                       '-p', 'reloc.initial_pose_frame:=livox_frame',
                                        '-p', 'runtime.still_dropout_max_sec:=3.0',
                                        # Short hold: a command expires well before the IMU timeout.
                                        '-p', 'still.cmd_hold_sec:=0.3'],
@@ -469,6 +470,7 @@ class LocalizationSmoke(unittest.TestCase):
                                        '--ros-args', '-p', 'reloc.origin_prior.enable:=false',
                                        # Map larger than the KISS limit: KISS disabled.
                                        '-p', 'reloc.kiss.max_target_points:=10',
+                                       '-p', 'reloc.initial_pose_frame:=livox_frame',
                                        '-p', 'runtime.still_dropout_max_sec:=0.0'],
                                        stdout=log, stderr=log)
             rclpy.init()

@@ -123,6 +123,7 @@ public:
     motion_.recordScan(still, scan_end, wheel_stamp);
   }
   const MotionTimeline& motionTimeline() const { return motion_; }
+  std::optional<BASIC::SE3> initialImuPose(const BASIC::SE3& pose, const BASIC::M3& level) const;
   const RelocOptions& relocOptions() const { return reloc_options_; }
   struct WheelOdomSample : WheelSample {
     BASIC::SE3 T_imu_chassis;
@@ -228,6 +229,7 @@ private:
   std::string map_frame_ = "map", loc_lidar_frame_ = "livox_frame";
   std::string base_frame_ = "livox_frame", level_frame_ = "level_frame";
   BASIC::SE3 lidar_base_;
+  std::string initial_pose_frame_;
   bool publish_tf_ = true, publish_odom_ = true, publish_path_ = true;
   double last_imu_received_ = -1, last_lidar_received_ = -1;
   double last_output_stamp_ = -1, last_path_stamp_ = -1, fps_ = 0;
