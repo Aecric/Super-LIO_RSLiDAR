@@ -140,6 +140,7 @@ struct LidarData
     std::size_t queue_at_sync = 0;
   };
   std::optional<Timing> timing;
+  std::size_t raw_points = 0;
   double start_time = 0.0;
   double end_time = 0.0;
   pcl::PointCloud<LI2Sup::PointXTZIT>::Ptr pc{nullptr};

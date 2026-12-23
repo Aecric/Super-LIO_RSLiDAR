@@ -442,6 +442,9 @@ void ROSWrapper::setupIO(){
               << RESET;
   }
 
+  quality_pub_ = create_publisher<MatchingQuality>(
+      localization_ ? "hikari_loc/matching_quality" : "/lio/matching_quality",
+      rclcpp::SensorDataQoS().keep_last(10));
   set_active_srv_ = this->create_service<std_srvs::srv::SetBool>(
       "~/set_active",
       [this](const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
@@ -620,6 +623,7 @@ void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr
     timing.dds_write_ns = info.get_rmw_message_info().source_timestamp;
   }
   const std::size_t ptsize = std::min<std::size_t>(msg->point_num, msg->points.size());
+  lidar_data.raw_points = ptsize;
   if(ptsize < 10) return;
   if(!msg->header.frame_id.empty()) lidar_frame_id_ = msg->header.frame_id;
   last_lidar_received_ = callback_time;
@@ -666,6 +670,7 @@ void ROSWrapper::stdMsgHandler(const sensor_msgs::msg::PointCloud2::SharedPtr ms
 
   last_lidar_received_ = now().seconds();
   LidarData lidar_data;
+  lidar_data.raw_points = static_cast<std::size_t>(msg->width) * msg->height;
   lidar_data.pc.reset(new pcl::PointCloud<LI2Sup::PointXTZIT>());
 
   double offset_time = 0.0;
@@ -886,6 +891,12 @@ bool ROSWrapper::sync_measure(MeasureGroup& meas){
   return true;
 }
 
+
+void ROSWrapper::publishQuality(MatchingQuality& quality, double scan_end) {
+  quality.header.stamp = toRosTime(scan_end);
+  quality.header.frame_id = localization_ ? map_frame_ : "world";
+  quality_pub_->publish(quality);
+}
 
 void ROSWrapper::pub_odom(const NavState& state){
   if (localization_) { publishLocalization(state); return; }

@@ -54,6 +54,7 @@ protected:
   void Propagation_Undistort();
   void DownSample();
   void Observe();
+  std::optional<ROSWrapper::MatchingQuality> quality_;
   virtual void UpdateMap();
   virtual void Output();
   void caceData();

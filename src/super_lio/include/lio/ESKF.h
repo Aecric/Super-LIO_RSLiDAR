@@ -91,6 +91,7 @@ public:
 
   Pose_t   GetPoseT() const { return Pose_t(current_time_, R_, p_); }
 
+  bool lastWheelAccepted() const { return last_wheel_accepted_; }
   COV GetCov() const { return P_; }
 
   BASIC::SE3 GetSE3() const { return BASIC::SE3(R_, p_); }
@@ -119,6 +120,7 @@ private:
     BASIC::V3 velocity, omega, info;
     BASIC::scalar max_innovation;
   };
+  bool last_wheel_accepted_ = false;
   std::optional<BodyVelocityObs> body_velocity_;
   BASIC::scalar zupt_info_ = 0;  // ZUPT information (1/sigma^2); 0 = off
   BASIC::V3 zacc_mean_acc_ = BASIC::V3::Zero();
