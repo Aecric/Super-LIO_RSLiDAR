@@ -68,6 +68,43 @@ TEST(Recovery, StationaryDriftNeverFeedsBackIntoPrediction) {
   EXPECT_FALSE(track.prior()->accepts(at(0,7)));
 }
 
+TEST(Recovery, ExpiredStationaryAnchorStillGuardsDrift) {
+  RelocOptions options;
+  RecoveryTrack track;
+  track.seed(at(0, 6), 0, options);
+  // Stay parked past max_age while scan matching drifts > 3 cm within radius.
+  for (int i = 1; i <= 350; ++i) {
+    const double t = i * 0.1;
+    track.propagate(t, rest, options);
+    const auto drifted = at(0, 6.2);
+    EXPECT_EQ(track.check(drifted, Vector3d::Zero(), rest, options), Decision::Accept);
+    track.observe(drifted, true, true, options);
+  }
+  ASSERT_TRUE(track.prior());
+  EXPECT_NEAR(track.prior()->pose(1, 3), 6.0, 1e-8);
+  EXPECT_FALSE(track.current(35.0, options));
+
+  // Further drift beyond the radius still triggers LOST instead of silently re-anchoring.
+  for (int i = 1; i <= options.recovery.conflict_frames; ++i) {
+    track.propagate(35.0 + i * 0.1, rest, options);
+    EXPECT_EQ(track.check(at(0, 6.6), Vector3d::Zero(), rest, options),
+              i < options.recovery.conflict_frames ? Decision::Suspect : Decision::Lost);
+    track.observe(at(0, 6.6), true, true, options);
+  }
+  ASSERT_TRUE(track.prior());
+  EXPECT_NEAR(track.prior()->pose(1, 3), 6.0, 1e-8);
+
+  // Independent motion after expiry invalidates the stale stationary anchor.
+  const RecoveryMotion forward{Vector3d(0.2, 0, 0), Vector3d::Zero()};
+  track.propagate(35.0 + (options.recovery.conflict_frames + 1) * 0.1, forward, options);
+  EXPECT_FALSE(track.prior());
+
+  // Moving without base-map refreshes still expires once max_age elapses.
+  track.seed(at(0, 0), 0, options);
+  for (int i = 1; i <= 301; ++i) track.propagate(i * 0.1, forward, options);
+  EXPECT_FALSE(track.prior());
+}
+
 TEST(Recovery, SpeedConflictNeedsConsecutiveEvidence) {
   RelocOptions o;
   RecoveryTrack t;

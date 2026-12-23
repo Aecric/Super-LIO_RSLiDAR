@@ -212,7 +212,8 @@ void SuperLIOReLoc::Reset() {
 bool SuperLIOReLoc::coldStartArmed() const {
   const auto& options = data_wrapper_->relocOptions();
   const int max_attempts = options.cold_start.max_attempts;
-  const bool local = options.last_pose.enable && !skip_local_ && (verified_pose_ || recovery_.prior());
+  const bool local = options.last_pose.enable && !skip_local_ &&
+                     (verified_pose_ || recovery_.current(recovery_.stamp(), options));
   return options.cold_start.enable && (kiss_ || (!tracked_ && options.origin_prior.enable) || local) &&
          (max_attempts == 0 || cold_start_attempts_ < max_attempts);
 }

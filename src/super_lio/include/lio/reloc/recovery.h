@@ -80,7 +80,15 @@ class RecoveryTrack {
     const double dt = stamp - stamp_;
     stamp_ = stamp;
     if (!prior_) return;
-    if (!motion || !(dt > 0 && dt <= 0.5) || stamp - anchor_time_ > o.recovery.max_age) {
+    if (!motion || !(dt > 0 && dt <= 0.5)) {
+      invalidate();
+      return;
+    }
+    // Keep a stationary anchor as a drift guard even after its recovery prior
+    // expires (current() still becomes false) until independent motion arrives.
+    const bool stationary = travel_ == 0 && turning_ == 0 &&
+                            motion->velocity.isZero() && motion->omega.isZero();
+    if (!stationary && stamp - anchor_time_ > o.recovery.max_age) {
       invalidate();
       return;
     }
