@@ -34,8 +34,17 @@ ros2 launch super_lio loclite.launch.py \
 
 初始化在设备**静止**时累积 10 帧点云与 IMU（重力拉平），对每个候选位姿执行 NDT 粗配 → [GenZ-ICP](https://github.com/cocel-postech/genz-icp) 精配 → **FC 假阳性屏障**，通过后开始跟踪。候选来源：
 
-1. **`/initialpose`**（RViz 2D Pose Estimate）：给出 **map ← lidar_frame** 初值，随时可发，会打断正在进行的冷启动。
+1. **`/initialpose`**（RViz 2D Pose Estimate）：默认给出 **map ← base_link** 初值。消息头仍填 map。后台任务结束后优先处理新初值。
 2. **开机与重新启用**。先以 `reloc.origin_prior.{x,y,z}` 为中心枚举航向，默认每 45° 一个初值。没有通过的候选时，再用 [KISS-Matcher](https://github.com/MIT-SPARK/KISS-Matcher) 在整张固定图上搜索。
+   - `reloc.origin_prior.workers` 默认 4，范围 1 到 4。每路独立使用 NDT，额外索引占用内存，设为 1 可串行运行。全部候选完成后按原顺序比较，若通过的候选彼此与最优解偏差超过歧义阈值，本轮拒绝。
+   - `reloc.origin_prior.adaptive_verify` 默认开启。仅首轮原点匹配通过且无歧义时，按最优候选的 FC 指标缩短验证窗口。下表每行条件需同时满足，优先采用较短窗口。未满足、重试或关闭此开关时使用完整窗口。手动初值、KISS 和运行中恢复沿用原验证策略。
+
+     | 验证帧数 | 总内点率 ≥ | 墙面内点率 ≥ | 覆盖率 ≥ | RMSE ≤ | 平移修正 ≤ | 旋转修正 ≤ |
+     |---|---|---|---|---|---|---|
+     | 3 | 95% | 90% | 87.5% | 0.05 m | 0.5 m | 5° |
+     | 5 | 90% | 85% | 75% | 0.065 m | 1 m | 10° |
+
+     窗口不超过 `reloc.verify.frames`（默认 10，设为 0 仍关闭冷启动验证）。逐帧验证通过前保持 INIT，不发布定位。阈值为初始建议值，部署前应回放重复结构场景并测量资源占用。
 3. **运行中 LOST**。本次启用期间已完成初始化后，自动恢复跳过原点搜索。优先围绕可信位置推算的中心搜索三个航向，俯仰和横滚取自当前重力方向。缺少连续推算时，仅在最近通过初始化验证的位置仍在有效期内且之后没有运动证据时，使用该位置作单个初值。局部匹配没有通过时尝试 KISS。局部结果在跟踪验证阶段失败后，下一轮跳过局部初值，仍用有效预测检查全局候选。没有可用来源时等待 `/initialpose`。手动初值可覆盖自动恢复，成功后重新建立参考。
 
 ### 可信位置与恢复验证
@@ -57,7 +66,7 @@ ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
   '{header: {frame_id: map}, pose: {pose: {position: {x: 0.0, y: 0.0, z: 0.0}, orientation: {w: 1.0}}}}'
 ```
 
-`/initialpose` 的 z 和完整四元数都会保留；非法数值、零四元数、非地图 frame 会被拒绝。运行中可再次发送初值，暂停输出并重新验证。`lio.relocation.init_pose` 是旧重定位入口的配置，纯定位模式使用 `/initialpose`。
+`reloc.initial_pose_frame` 指定消息描述的车体坐标系。默认 base_link。若与 system.base_frame_id 相同则使用配置外参，否则查询雷达到车体的 TF（关闭轮速 TF 且车体系匹配时使用配置外参）。缺少 TF 时等待重试。二维车头方向结合 IMU 重力恢复倾角，完整三维车体姿态和位置按外参转换。旧发布端发送雷达位姿时，将该参数设为 system.lidar_frame_id 的实际值（如 livox_frame）。非法数值、零四元数、非地图 frame 会被拒绝。运行中可再次发送初值，暂停输出并重新验证。`lio.relocation.init_pose` 是旧重定位入口的配置，纯定位模式使用 `/initialpose`。
 
 `~/set_active` 服务可停用/启用传感器订阅（`loclite.launch.py` 启动时节点名为 `super_lio_loc`，即 `/super_lio_loc/set_active`；`ros2 run` 直接启动时为 `/super_lio/set_active`，与同样用 `ros2 run` 启动的建图节点同名，同时运行时需用 `--ros-args -r __node:=<name>` 改名）；重新启用后重新发送 `/initialpose`，固定地图仍保留。有效匹配不足或输入掉线后停止发布跟踪位姿，转入等待初值恢复流程。
 
@@ -85,7 +94,7 @@ ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
 | 值 | 名称 | 本实现中的含义 | 输出 |
 |---|---|---|---|
 | 0 | 未初始化 | 未使用 | — |
-| 1 | INIT | 收到 `/initialpose` 或冷启动开始累积点云，正在配准；配准通过后在验证窗口（`reloc.verify.frames` 帧）内仍保持 1 | 不发布 odom / path / TF |
+| 1 | INIT | 收到 `/initialpose` 或冷启动开始累积点云，正在配准；配准通过后在验证窗口（首轮原点匹配可缩短）内仍保持 1 | 不发布 odom / path / TF |
 | 2 | GOOD | 初始化配准与验证窗口均已通过，且当前帧有效匹配 ≥ 10 点、状态有限、IMU 和雷达未超时 | 发布 odom / path / TF，`fps`、`in_map=1` 有效 |
 | 3 | DEGRADED | 处于 GOOD 且静止（ZUPT 或姿态保持生效，轮速确认静止或回退指令空闲）时 IMU / 雷达超时：位姿保持不变，不复位滤波器 | 无新数据故不发布新位姿，`in_map=1` |
 | 4 | LOST | 跟踪中有效匹配 < 10 点或状态非有限；或处于 GOOD 且非静止时 IMU / 雷达超时（默认 1 / 2 秒）；或 DEGRADED 期间收到运动指令、断流超过 `runtime.still_dropout_max_sec`（默认 5 秒） | 停止发布新位姿 |

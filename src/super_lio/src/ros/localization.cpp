@@ -1,4 +1,5 @@
 #include "ros/ROSWrapper.h"
+#include "lio/reloc/recovery.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -41,6 +42,9 @@ void ROSWrapper::setupLocalization() {
       (V3(x, y, z).norm() > 1e-6 || (rotation - M3::Identity()).norm() > 1e-6))
     throw std::runtime_error("Identical base/lidar frames require identity extrinsic");
   lidar_base_ = base_lidar.inverse();
+  initial_pose_frame_ = declare_parameter<std::string>("reloc.initial_pose_frame", "base_link");
+  if (initial_pose_frame_.empty() || initial_pose_frame_ == map_frame_)
+    throw std::runtime_error("reloc.initial_pose_frame must name the robot or LiDAR frame");
   publish_tf_ = declare_parameter<bool>("runtime.publish_tf", true);
   publish_odom_ = declare_parameter<bool>("runtime.publish_odom", true);
   publish_path_ = declare_parameter<bool>("runtime.publish_path", true);
@@ -135,6 +139,9 @@ void ROSWrapper::setupLocalization() {
   r.last_pose.enable = declare_parameter<bool>("reloc.last_pose.enable", r.last_pose.enable);
   r.last_pose.max_delta_trans = declare_parameter<double>("reloc.last_pose.max_delta_trans", r.last_pose.max_delta_trans);
   r.last_pose.max_delta_rot_deg = declare_parameter<double>("reloc.last_pose.max_delta_rot_deg", r.last_pose.max_delta_rot_deg);
+  r.origin_prior.workers = declare_parameter<int>("reloc.origin_prior.workers", r.origin_prior.workers);
+  r.origin_prior.adaptive_verify = declare_parameter<bool>("reloc.origin_prior.adaptive_verify",
+                                                           r.origin_prior.adaptive_verify);
   r.origin_prior.enable = declare_parameter<bool>("reloc.origin_prior.enable", r.origin_prior.enable);
   r.origin_prior.x = declare_parameter<double>("reloc.origin_prior.x", r.origin_prior.x);
   r.origin_prior.y = declare_parameter<double>("reloc.origin_prior.y", r.origin_prior.y);
@@ -258,6 +265,7 @@ void ROSWrapper::setupLocalization() {
       r.verify.min_match_ratio < 0 || r.verify.min_match_ratio > 1 ||
       r.verify.max_still_drift <= 0 || r.verify.max_speed <= 0 ||
       !positive(r.last_pose.max_delta_trans) || !positive(r.last_pose.max_delta_rot_deg) ||
+      r.origin_prior.workers < 1 || r.origin_prior.workers > 4 ||
       r.origin_prior.yaw_step_deg <= 0 || r.origin_prior.yaw_step_deg > 360 ||
       r.origin_prior.max_delta_trans <= 0 || r.kiss.min_agreeing_candidates < 1 || r.genz.map_voxel <= 0 ||
       r.genz.max_points_per_voxel < 1 || r.genz.max_iterations < 1 || r.genz.coarse_max_corr <= 0 ||
@@ -309,13 +317,39 @@ void ROSWrapper::setupLocalization() {
   setupVehicleCloud();
 }
 
+std::optional<SE3> ROSWrapper::initialImuPose(const SE3& pose, const M3& level) const {
+  if (initial_pose_frame_ == loc_lidar_frame_) return pose * g_lidar_imu.inverse();
+  SE3 lidar_base;
+  if (initial_pose_frame_ == base_frame_) {
+    lidar_base = lidar_base_;
+  } else if (!reloc_options_.wheel_odom.use_tf &&
+             initial_pose_frame_ == reloc_options_.wheel_odom.frame_id) {
+    lidar_base = wheel_lidar_chassis_;
+  } else {
+    try {
+      const auto tf = wheel_tf_buffer_->lookupTransform(loc_lidar_frame_, initial_pose_frame_, tf2::TimePointZero);
+      const auto& q = tf.transform.rotation;
+      const auto& t = tf.transform.translation;
+      lidar_base = SE3(Quat(q.w,q.x,q.y,q.z).normalized(), V3(t.x,t.y,t.z));
+    } catch (const tf2::TransformException& e) {
+      LOG(WARNING) << "[Reloc] waiting for initialpose TF: " << e.what();
+      return std::nullopt;
+    }
+  }
+  const auto T = manualImuPose(pose.matrix().cast<double>(),
+      (g_lidar_imu * lidar_base).matrix().cast<double>(), level.cast<double>());
+  if (!T.allFinite()) return std::nullopt;
+  return SE3(M3(T.topLeftCorner<3,3>().cast<scalar>()), V3(T.topRightCorner<3,1>().cast<scalar>()));
+}
+
 void ROSWrapper::setupWheelOdom() {
   const auto& w = reloc_options_.wheel_odom;
-  if (!w.enable) return;
-  if (w.use_tf) {
+  if (w.use_tf || (initial_pose_frame_ != loc_lidar_frame_ && initial_pose_frame_ != base_frame_ &&
+                   initial_pose_frame_ != w.frame_id)) {
     wheel_tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
     wheel_tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*wheel_tf_buffer_);
-  } else {
+  }
+  if (!w.use_tf) {
     const auto& a = w.lidar_to_base_xyz_rpy;
     const M3 R = (Eigen::AngleAxis<scalar>(a[5], V3::UnitZ()) *
                   Eigen::AngleAxis<scalar>(a[4], V3::UnitY()) *
@@ -323,6 +357,7 @@ void ROSWrapper::setupWheelOdom() {
     wheel_lidar_chassis_ = SE3(R, V3(a[0], a[1], a[2]));
   }
 
+  if (!w.enable) return;
   using Odom = nav_msgs::msg::Odometry;
   wheel_sub_ = create_subscription<Odom>(
       w.topic, rclcpp::QoS(rclcpp::KeepLast(10)).best_effort(), [this](Odom::ConstSharedPtr msg) {

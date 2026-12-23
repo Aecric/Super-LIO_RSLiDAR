@@ -3,6 +3,7 @@
 
 #include <sys/resource.h>
 #include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #include <tbb/blocked_range.h>
 #include <tbb/concurrent_vector.h>
 #include <tbb/enumerable_thread_specific.h>
@@ -433,7 +434,7 @@ bool SuperLIOReLoc::verifyScan(const NavState& state, std::size_t matched) {
   verify_min_ratio_ = std::min(verify_min_ratio_, ratio);
   verify_max_drift_ = std::max(verify_max_drift_, drift);
   verify_max_speed_ = std::max(verify_max_speed_, speed);
-  const int frames = verify_runtime_ ? std::max(1, verify.frames) : verify.frames;
+  const int frames = verify_total_;
   LOG(INFO) << " ---> [Verify] scan " << frames - verify_left_ + 1 << "/" << frames << ": match "
             << matched << "/" << scan_points << " (" << ratio << "), drift " << drift << " m"
             << (verify_check_drift_ ? " drift checked" : "") << ", |v| " << speed << " m/s";
@@ -721,8 +722,19 @@ bool SuperLIOReLoc::kf_init(){
         data_wrapper_->setLocState(5);
         return false;
       }
+      SE3 guess = verified_pose_.value_or(SE3());
+      if (manual) {
+        const auto converted = data_wrapper_->initialImuPose(re_init_pose_, rot);
+        if (!converted) {
+          imu_cout = init_frame_count = 0;
+          init_obs_data_->clear();
+          return false;
+        }
+        guess = *converted;
+        LOG(INFO) << "[Reloc] manual map <- IMU seed " << guess.matrix();
+      }
       AlignmentInput input{options, std::exchange(init_obs_data_, pcl::make_shared<PointCloudType>()),
-          g_lidar_imu, manual ? re_init_pose_ : verified_pose_.value_or(SE3()),
+          g_lidar_imu, guess,
           rot, manual, search, verify_prior_, cold_start_attempts_, ndt_, genz_, fc_, kiss_};
       alignment_valid_ = true;
       alignment_scan_end_ = measures_.lidar.end_time;
@@ -815,9 +827,11 @@ bool SuperLIOReLoc::kf_init(){
   }
 
   if (data_wrapper_->localization()) {
-    // Not GOOD yet: the first scans after the alignment stall must confirm the pose.
-    const auto& verify = data_wrapper_->relocOptions().verify;
-    verify_left_ = verify_runtime_ ? std::max(1, verify.frames) : verify.frames;
+    const int frames = data_wrapper_->relocOptions().verify.frames;
+    verify_total_ = verify_runtime_ ? std::max(1, frames) : frames;
+    if (completed && completed->origin_frames && !verify_runtime_)
+      verify_total_ = *completed->origin_frames;
+    verify_left_ = verify_total_;
     pending_anchor_ = true;
     verify_anchor_ = state.p;
     scan_motion_.reset(measures_.lidar.end_time, kf_->GetNavState());
@@ -856,9 +870,9 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
   // Failed manual or global verification must not retire the local seed.
   AlignmentResult result;
   if (input.manual) {
-    // /initialpose denotes map<-lidar, while the query is in IMU.
+    // Already converted to map <- IMU on the ROS executor.
     selection = selectCandidate(
-        input, query, {(input.guess * input.lidar_imu.inverse()).matrix().cast<double>()},
+        input, query, {input.guess.matrix().cast<double>()},
         options.fc.max_delta_trans_manual, options.fc.max_delta_rot_deg_manual, 1, "initialpose", T);
   } else {
     Eigen::Matrix4d T_level_imu = Eigen::Matrix4d::Identity();
@@ -893,7 +907,7 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
         guesses.push_back(T_map_level * T_level_imu);
       }
       selection = selectCandidate(input, query, guesses, origin.max_delta_trans,
-                                  origin.yaw_step_deg / 2 + 10.0, 1, "origin", T);
+                                  origin.yaw_step_deg / 2 + 10.0, 1, "origin", T, &result.origin_frames);
     }
     // An ambiguous scene stays ambiguous for KISS: retry with the next window.
     if (selection == Selection::kNone && input.kiss) {
@@ -924,23 +938,23 @@ SuperLIOReLoc::AlignmentResult SuperLIOReLoc::alignToMap(const AlignmentInput& i
 
 SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
     const AlignmentInput& input, const CloudPtr& query, const std::vector<Eigen::Matrix4d>& guesses, double max_delta_trans,
-    double max_delta_rot_deg, std::size_t min_passed, const char* label, Eigen::Matrix4d& T_map_imu) {
+    double max_delta_rot_deg, std::size_t min_passed, const char* label, Eigen::Matrix4d& T_map_imu, std::optional<int>* origin_frames) {
   const auto& options = input.options;
   struct Passed {
     Eigen::Matrix4d T;
     FcGate::Report report;
   };
-  std::vector<Passed> passed;
-  for (std::size_t i = 0; i < guesses.size(); ++i) {
-    // NDT widens the basin before GenZ-ICP: hand-placed, origin and KISS
-    // guesses can be a metre or more and 10-20 degrees off.
-    Eigen::Matrix4d refined = guesses[i];
-    CloudPtr unused(new PointCloudType());
-    input.ndt->setInputSource(query);
-    input.ndt->align(*unused, guesses[i].cast<float>());
-    const Eigen::Matrix4d coarse = input.ndt->getFinalTransformation().cast<double>();
-    if (input.ndt->hasConverged() && coarse.allFinite()) refined = coarse;
-    FcGate::Report report;
+  // The target is immutable during alignment. NDT also stores mutable source,
+  // search trees and optimizer state, so never shallow-copy a matcher.
+  std::vector<Passed> results(guesses.size());
+  auto evaluate = [&](std::size_t i, Ndt& ndt) {
+    auto& refined = results[i].T;
+    auto& report = results[i].report;
+    refined = guesses[i];
+    PointCloudType unused;
+    ndt.align(unused, guesses[i].cast<float>());
+    const Eigen::Matrix4d coarse = ndt.getFinalTransformation().cast<double>();
+    if (ndt.hasConverged() && coarse.allFinite()) refined = coarse;
     if (input.genz->Refine(query, refined, refined))
       report = input.fc->Check(query, guesses[i], refined, max_delta_trans, max_delta_rot_deg);
     if (input.prior && !input.prior->accepts(refined)) {
@@ -948,6 +962,39 @@ SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
                 << input.prior->distance(refined) << " m, " << input.prior->rotation(refined) << " deg";
       report.pass = false;
     }
+  };
+  if (guesses.empty()) return Selection::kNone;
+  const int lanes = origin_frames ? std::min<int>(options.origin_prior.workers, guesses.size()) : 1;
+  auto run = [&](Ndt& ndt, int lane) {
+    ndt.setInputSource(query);
+    for (std::size_t i = lane; i < guesses.size(); i += lanes) evaluate(i, ndt);
+  };
+  if (lanes == 1) {
+    run(*input.ndt, 0);
+  } else {
+    const auto target = input.ndt->getInputTarget();
+    const auto epsilon = input.ndt->getTransformationEpsilon();
+    const auto iterations = input.ndt->getMaximumIterations();
+    const auto resolution = input.ndt->getResolution();
+    // Bound nested GenZ TBB work within the same arena.
+    tbb::task_arena arena(lanes);
+    arena.execute([&] {
+      tbb::parallel_for(0, lanes, [&](int lane) {
+        if (lane == 0) return run(*input.ndt, lane);
+        Ndt local;
+        local.setTransformationEpsilon(epsilon);
+        local.setMaximumIterations(iterations);
+        local.setResolution(resolution);
+        local.setInputTarget(target);
+        run(local, lane);
+      });
+    });
+  }
+
+  // Stable seed order preserves the serial tie-break and log order.
+  std::vector<Passed> passed;
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    const auto& [refined, report] = results[i];
     const Eigen::Vector3d t = refined.block<3, 1>(0, 3);
     LOG(INFO) << (report.pass ? GREEN : RED) << " ---> [FC-Init] " << label << " candidate "
               << i + 1 << "/" << guesses.size() << (report.pass ? " PASS" : " REJECT")
@@ -983,6 +1030,14 @@ SuperLIOReLoc::Selection SuperLIOReLoc::selectCandidate(
     LOG(WARNING) << RED << " ---> [FC-Init] " << label << ": " << passed.size()
                  << " passing candidate(s), need " << min_passed << " that agree" << RESET;
     return Selection::kNone;
+  }
+  if (origin_frames) {
+    const auto& r = best->report;
+    *origin_frames = originVerifyFrames(options.verify.frames, options.origin_prior.adaptive_verify,
+        input.attempt, r.inlier_ratio, r.wall_inlier_ratio, r.coverage, r.rmse,
+        r.delta_trans, r.delta_rot_deg);
+    LOG(INFO) << "[FC-Init] origin workers=" << lanes << " verify_frames=" << **origin_frames
+              << " best: " << r.Describe();
   }
   T_map_imu = best->T;
   return Selection::kAccepted;

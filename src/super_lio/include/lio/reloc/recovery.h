@@ -9,6 +9,35 @@
 
 namespace LI2Sup {
 
+// A planar base pose specifies heading, not the attitude of a tilted LiDAR.
+// Solve yaw after levelling the IMU, then apply the full lever arm.
+inline Eigen::Matrix4d manualImuPose(const Eigen::Matrix4d& map_base,
+                                     const Eigen::Matrix4d& imu_base,
+                                     const Eigen::Matrix3d& level) {
+  Eigen::Matrix4d result = map_base * imu_base.inverse();
+  if (map_base(2,2) > 0 && map_base.block<1,2>(2,0).norm() < 1e-6) {
+    const Eigen::Vector3d forward = level * imu_base.topLeftCorner<3,3>().col(0);
+    const double yaw = std::atan2(map_base(1,0), map_base(0,0)) - std::atan2(forward.y(), forward.x());
+    result.topLeftCorner<3,3>() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() * level;
+    result.topRightCorner<3,1>() = map_base.topRightCorner<3,1>() -
+        result.topLeftCorner<3,3>() * imu_base.topRightCorner<3,1>();
+  }
+  return result;
+}
+
+// Only called after FC, agreement and ambiguity checks. Never extend an
+// explicitly shorter window, including the documented zero-frame override.
+inline int originVerifyFrames(int frames, bool adaptive, int attempt, double inlier,
+                              double wall, double coverage, double rmse,
+                              double translation, double rotation_deg) {
+  if (!adaptive || attempt != 1) return frames;
+  if (inlier >= 0.95 && wall >= 0.90 && coverage >= 0.875 && rmse <= 0.05 &&
+      translation <= 0.5 && rotation_deg <= 5.0) return std::min(frames, 3);
+  if (inlier >= 0.90 && wall >= 0.85 && coverage >= 0.75 && rmse <= 0.065 &&
+      translation <= 1.0 && rotation_deg <= 10.0) return std::min(frames, 5);
+  return frames;
+}
+
 // Manual alignment is handled separately. A failed local verification may
 // skip the seeds, but must not disable the independent physical bound.
 enum class Search { Startup, Predicted, Verified, Global, Wait };

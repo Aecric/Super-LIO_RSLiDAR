@@ -15,6 +15,40 @@ Matrix4d at(double x, double y, double yaw = 0) {
   return pose;
 }
 
+TEST(Recovery, BaseYawWithTiltAndTranslationRoundTrips) {
+  Matrix4d imu_base = at(0.15,-0.04,M_PI_2);
+  imu_base(2,3) = 0.25;
+  imu_base.topLeftCorner<3,3>() = Eigen::AngleAxisd(0.38,Vector3d::UnitX()).toRotationMatrix()
+      * imu_base.topLeftCorner<3,3>().eval();
+  const auto base = at(12,9,-1.77);
+  const Eigen::Matrix3d level = Eigen::AngleAxisd(-0.38,Vector3d::UnitX()).toRotationMatrix();
+  const auto imu = manualImuPose(base,imu_base,level);
+  EXPECT_TRUE((imu * imu_base).isApprox(base,1e-9));
+  const auto tilted = manualImuPose(base,imu_base,Eigen::Matrix3d::Identity());
+  const Matrix4d back = tilted * imu_base;
+  EXPECT_NEAR(std::atan2(back(1,0),back(0,0)), -1.77, 1e-9);
+  EXPECT_TRUE(back.col(3).isApprox(base.col(3)));
+  EXPECT_TRUE(manualImuPose(back,imu_base,level).isApprox(tilted,1e-9));
+}
+
+TEST(Recovery, OriginConfidenceRequiresAllMetrics) {
+  EXPECT_EQ(originVerifyFrames(10,true,1,.95,.90,.875,.05,.5,5),3);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.90,.85,.75,.065,1,10),5);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.95,.90,.875,.06,.5,5),5);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.99,.70,.01,0,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.99,1,.01,0,11),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.99,1,.01,1.1,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.89,.99,1,.01,0,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,1,.99,.84,1,.01,0,0),10);
+}
+
+TEST(Recovery, OriginVerifyHonorsRetryAndConfiguredWindow) {
+  EXPECT_EQ(originVerifyFrames(10,false,1,1,1,1,0,0,0),10);
+  EXPECT_EQ(originVerifyFrames(10,true,2,1,1,1,0,0,0),10);
+  EXPECT_EQ(originVerifyFrames(2,true,1,1,1,1,0,0,0),2);
+  EXPECT_EQ(originVerifyFrames(0,true,1,1,1,1,0,0,0),0);
+}
+
 TEST(Recovery, OriginOnlyAtStartup) {
   EXPECT_EQ(recoverySearch(false, true, false, false, true), Search::Startup);
   EXPECT_EQ(recoverySearch(true, true, true, true, true), Search::Predicted);
